@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2020-2026 F4PGA Authors
+#
+# Containerfile for building the Project U-Ray documentation.
+#
+# This is a minimal, reproducible build environment for the Sphinx docs.
+# It is intentionally separate from the Vivado-dependent generic/ flow:
+# documentation building needs only Python + Sphinx, not the ~54 GB Vivado
+# toolchain.  Build with the provided build-docs.sh (rootless podman).
+#
+#   podman build -t prjuray-docs -f Containerfile.docs .
+#
+# Or use build-docs.sh which handles the build + output extraction.
+
+FROM docker.io/library/python:3.12-slim
+
+# Build arguments
+ARG PIP_INDEX_URL=https://pypi.org/simple
+
+# System deps (none strictly required; keep image lean)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        git \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /work
+
+# Install documentation dependencies first (better layer caching).
+# The SymbiFlow markdown-symlinks extension is pulled from GitHub.
+COPY docs/requirements.txt /work/docs/requirements.txt
+RUN pip install --no-cache-dir \
+        --index-url "${PIP_INDEX_URL}" \
+        sphinx \
+        recommonmark \
+        docutils \
+        sphinx-markdown-tables \
+        sphinxcontrib-napoleon \
+        sphinx_materialdesign_theme \
+        "git+https://github.com/SymbiFlow/sphinxcontrib-markdown-symlinks"
+
+# Copy the whole repository (docs reference source files via :source: roles).
+COPY . /work
+
+# Default command: build HTML docs into /work/_build/html
+CMD ["sphinx-build", "-b", "html", "docs", "_build/html"]

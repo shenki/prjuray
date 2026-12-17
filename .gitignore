@@ -2,6 +2,7 @@ database/*
 env
 build
 build_*
+_build
 logs
 logs_*
 database
