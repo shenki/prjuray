@@ -55,6 +55,22 @@ tile_type_&lt;type&gt;.json / tileconn.json
     the die directories, together with a nextpnr-shape
     ``tilegrid_nextpnr.json`` adapter).
 
+site_type_&lt;type&gt;.json / wire_intents.json
+    BEL / site-type definitions, produced by
+    :source:`generic/python/export_sitetypes.py` from
+    :source:`generic/tcl/dump_sitetypes.tcl` dumps (run by
+    :source:`generic/dump_sitetypes.sh`): per site type the site pins
+    (direction), intra-site site PIPs, the BEL list (type, routing,
+    pins) in the prjxray-db schema, plus the additive ``bels`` /
+    ``alternate_types`` fields.  Published flat at family level.
+    **Warning:** these are prjxray-schema site files, *not* the
+    nextpnr ``--metadata`` site_type format -- a second, incompatible
+    schema of the same file name exists (its site-wire names and BEL
+    type taxonomy are modelling choices, not Vivado properties);
+    feeding these files to a metadata consumer crashes its reader.
+    ``wire_intents.json`` is a scaffold: the full nextpnr intent table
+    with empty tiles (every wire resolves to ``GENERIC``).
+
 Documentation model
 ===================
 

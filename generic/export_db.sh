@@ -54,6 +54,20 @@ if [ -d "$conn" ]; then
             -exec cp -p {} "$out/$die/" \;
     done
 fi
+# Site types / BEL definitions (generic/dump_sitetypes.sh +
+# export_sitetypes.py): arch-level site_type_*.json in the flat
+# prjxray-db family layout and the wire_intents.json scaffold.  Absent
+# when the site-type export has not been run for this architecture.
+# NOTE: these are prjxray-schema site files, NOT the nextpnr
+# --metadata site_type format (spec 2.2.3 -- the README table says so).
+sitestypes=$db/sitetypes
+if [ -d "$sitestypes" ]; then
+    find "$sitestypes" -maxdepth 1 -name 'site_type_*.json' \
+        -exec cp -p {} "$out/" \;
+    if [ -f "$sitestypes/wire_intents.json" ]; then
+        cp -p "$sitestypes/wire_intents.json" "$out/"
+    fi
+fi
 
 cp "$top/generic/export/CC0-1.0.txt" "$out/COPYING"
 
@@ -84,6 +98,8 @@ for die in dies:
                 f'{len(undoc)} | {med} | {unowned} |')
 nseg = len([f for f in os.listdir(out) if f.startswith('segbits_')])
 nconn = len([f for f in os.listdir(out) if f.startswith('tile_type_')])
+nsitest = len([f for f in os.listdir(out)
+               if f.startswith('site_type_')])
 connrows = ''
 if nconn:
     connrows = (
@@ -98,6 +114,22 @@ if nconn:
         'nextpnr tilegrid shape (Vivado grid coordinates, site lists), '
         'next to the bit-range `tilegrid.json` |\n'
     ).format(nconn=nconn)
+siterows = ''
+if nsitest:
+    siterows = (
+        '| `site_type_<sitetype>.json` ({nsitest} files) | per site '
+        'type: site pins (direction), intra-site site PIPs (`<BEL>:'
+        '<pin>` keys) and the BEL list (type, routing), in the '
+        'prjxray-db schema plus an additive `bels` field. These are '
+        'prjxray-schema site files, *not* the nextpnr `--metadata` '
+        'site_type format |\n'
+    ).format(nsitest=nsitest)
+if os.path.exists(os.path.join(out, 'wire_intents.json')):
+    siterows += (
+        '| `wire_intents.json` | wire-intent scaffold: the full '
+        'nextpnr intent table with empty tiles (every wire resolves '
+        'to GENERIC) |\n'
+    )
 readme = f"""# prjuray-db-{arch.lower()}: {arch} bit database
 
 Bitstream documentation database for the AMD (Xilinx) {arch} dies available
@@ -120,7 +152,7 @@ send reports and changes to the Project U-Ray repository.
 | `registers.db`, `registers.txt` | configuration register settings (`BITSTREAM.*` properties) |
 | `<die>/tilegrid.json` | per die: every tile with its type, grid position and bit ranges (frame base address, frame count, bit offset and bit count within the frames) |
 | `<die>/colmap.json` | per die: grid column to frame column map |
-""" + connrows + """
+""" + connrows + siterows + """
 
 Tile types found only at the bottom and top edge of a clock region row, which
 have a different layout at each edge, split into two types: the top instances

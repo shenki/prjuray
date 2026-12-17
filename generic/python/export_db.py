@@ -5,6 +5,8 @@
 
   database/generic/<arch>/segbits_<type>.db, segbits_opt_<type>.db,
       defaults_<type>.db, registers.db, registers.txt
+  database/generic/<arch>/site_type_<type>.json, wire_intents.json
+      (site-type export, when it has been run)
   database/generic/<arch>/<die>/tilegrid.json
   database/generic/devices.json   device/part -> {arch, die}
 """
@@ -62,6 +64,14 @@ def main():
                     continue
                 for f in glob.glob(os.path.join(sub, '*.json')):
                     shutil.copy(f, dst_die)
+        # Site types / BEL definitions (export_sitetypes.py): arch-level
+        # site_type_*.json (prjxray-db flat family layout) and the
+        # wire_intents.json scaffold.
+        sitestypes = os.path.join(d, 'sitetypes')
+        if os.path.isdir(sitestypes):
+            for pat in ('site_type_*.json', 'wire_intents.json'):
+                for f in glob.glob(os.path.join(sitestypes, pat)):
+                    shutil.copy(f, dst)
     with open(os.path.join(args.out, 'devices.json'), 'w') as f:
         json.dump(devices, f, indent=1, sort_keys=True)
     shutil.copy(os.path.join(dieslib.URAY_DIR, 'generic', 'README.md'),

@@ -18,6 +18,7 @@ For every prjxray-db device whose die we have a tile grid for, compare:
 Usage:
   xcheck_prjxray.py --prjxray-db <path> --out <report.md>
       [--db build/db/Series7] [--build build] [--tilegrid-only]
+      [--connectivity [DIR]] [--site-types [DIR]]
 """
 import argparse
 import collections
@@ -689,6 +690,183 @@ def report_connectivity(conn_dir, pxdb, devices):
     return out
 
 
+# ---------------------------------------------------------------------------
+# Site types (--site-types): our site-type export (generic/python/
+# export_sitetypes.py) against a prjxray-db checkout -- pilot gate G3-3.
+# The site-type files are family level; the prjxray-db layout is flat
+# (<fam>/site_type_<ST>.json), the old prjuray-db used a site_types/
+# subdirectory (<fam>/site_types/site_type_<ST>.json, e.g. zynqusp).
+
+
+def load_ours_sitetypes(st_dir):
+    """{site type: site_type JSON} of our site-type export (the additive
+    bels / alternate_types fields are ignored by the comparison)."""
+    out = {}
+    for path in sorted(glob.glob(os.path.join(
+            st_dir, 'site_type_*.json'))):
+        st = os.path.basename(path)[len('site_type_'):-len('.json')]
+        with open(path) as f:
+            out[st] = json.load(f)
+    return out
+
+
+def px_sitetypes(pxdb, fam):
+    """{site type: path} of a family's site-type files, in either
+    layout (flat prjxray-db, or site_types/ subdirectory)."""
+    out = {}
+    for d in (os.path.join(pxdb, fam),
+              os.path.join(pxdb, fam, 'site_types')):
+        for path in sorted(glob.glob(os.path.join(d, 'site_type_*.json'))):
+            st = os.path.basename(path)[len('site_type_'):-len('.json')]
+            out.setdefault(st, path)
+    return out
+
+
+def compare_site_types(o, px):
+    """site_pins name + direction and site_pips key + from/to pairs of
+    two site-type JSONs (prjxray-db schema; our additive fields ignored)
+    -> per-type diff dict."""
+    r = {
+        'pins_ok': 0, 'pins_missing': [], 'pins_extra': [],
+        'dir_mismatch': [],
+        'pips_ok': 0, 'pips_missing': [], 'pips_extra': [],
+        'pips_pair_diff': [],
+    }
+    op, pp = o.get('site_pins', {}), px.get('site_pins', {})
+    for name in sorted(set(op) & set(pp)):
+        if (op[name].get('direction') == pp[name].get('direction')):
+            r['pins_ok'] += 1
+        else:
+            r['dir_mismatch'].append(
+                (name, op[name].get('direction'),
+                 pp[name].get('direction')))
+    r['pins_missing'] = sorted(set(op) - set(pp))
+    r['pins_extra'] = sorted(set(pp) - set(op))
+    kp = lambda d: {k: (v.get('from_pin'), v.get('to_pin'))
+                    for k, v in d.items()}
+    kp_o, kp_p = kp(o.get('site_pips', {})), kp(px.get('site_pips', {}))
+    for key in sorted(set(kp_o) & set(kp_p)):
+        if kp_o[key] == kp_p[key]:
+            r['pips_ok'] += 1
+        else:
+            r['pips_pair_diff'].append((key, kp_o[key], kp_p[key]))
+    r['pips_missing'] = sorted(set(kp_o) - set(kp_p))
+    r['pips_extra'] = sorted(set(kp_p) - set(kp_o))
+    return r
+
+
+def report_site_types(st_dir, pxdb, devices):
+    """The --site-types section: our site_type_*.json against the
+    prjxray-db checkout, per family (site types are family level, so
+    the sections are per family, not per device).  Series7 types are
+    the ones with a prjxray-db counterpart; other families are listed
+    as prjxray-only or ours-only when they exist in the checkout."""
+    out = ['## Site types\n']
+    w = out.append
+    w('Our `site_type_*.json` against the prjxray-db checkout: '
+      '`site_pins` name + direction sets and `site_pips` key sets with '
+      'their from / to pairs (our additive `bels` / `alternate_types` '
+      'fields are ignored).  Pilot gate G3-3; US+ site types have no '
+      'prjxray-db counterpart and stay ours-only.\n')
+    ours = load_ours_sitetypes(st_dir)
+    if not ours:
+        w(f'No site_type_*.json in `{st_dir}` (run '
+          'generic/dump_sitetypes.sh + export_sitetypes.py first).\n')
+        return out
+    seen = set()
+    thin_fams = []
+    for fam, _dev, _die, _path in devices:
+        if fam in seen:
+            continue
+        seen.add(fam)
+        pxtypes = px_sitetypes(pxdb, fam)
+        if not pxtypes:
+            # A family dir in the checkout without site_type files is a
+            # thin checkout, not an absence of counterparts: recorded
+            # so the ours-only list does not misread it.
+            thin_fams.append(fam)
+            continue
+        shared = sorted(set(ours) & set(pxtypes))
+        w(f'### {fam}\n')
+        w(f'Site types: ours {len(ours)}, prjxray {len(pxtypes)}, '
+          f'shared {len(shared)}.\n')
+        w('| site type | pins ok | pins only (ours / px) | '
+          'direction mismatches | pips ok | pips only (ours / px) | '
+          'from/to diffs |')
+        w('| --- | --- | --- | --- | --- | --- | --- |')
+        bad = 0
+        for st in shared:
+            with open(pxtypes[st]) as f:
+                px = json.load(f)
+            r = compare_site_types(ours[st], px)
+            bad += len(r['pins_missing']) + len(r['pins_extra']) \
+                + len(r['dir_mismatch']) + len(r['pips_missing']) \
+                + len(r['pips_extra']) + len(r['pips_pair_diff'])
+            ex = ', '.join(f'`{n}` {x!r} vs {y!r}'
+                           for n, x, y in r['dir_mismatch'][:3])
+            w(f'| {st} | {r["pins_ok"]} | '
+              f'{len(r["pins_missing"])} / {len(r["pins_extra"])} | '
+              f'{len(r["dir_mismatch"])}'
+              + (f' ({ex})' if r['dir_mismatch'] else '')
+              + f' | {r["pips_ok"]} | '
+              f'{len(r["pips_missing"])} / {len(r["pips_extra"])} | '
+              f'{len(r["pips_pair_diff"])} |')
+        w('')
+        if bad == 0:
+            w('All shared site types match (G3-3 target: 0 '
+              'unexplained deltas; prjxray\'s known gaps are listed '
+              'per type above).\n')
+        for st in shared:
+            with open(pxtypes[st]) as f:
+                px = json.load(f)
+            r = compare_site_types(ours[st], px)
+            diffs = []
+            if r['pins_missing']:
+                diffs.append('pins only in ours: '
+                             + ', '.join(f'`{n}`'
+                                         for n in r['pins_missing'][:6]))
+            if r['pins_extra']:
+                diffs.append('pins only in prjxray: '
+                             + ', '.join(f'`{n}`'
+                                         for n in r['pins_extra'][:6]))
+            for n, x, y in r['dir_mismatch'][:6]:
+                diffs.append(f'direction `{n}` {x!r} vs {y!r}')
+            if r['pips_missing']:
+                diffs.append('site PIPs only in ours: '
+                             + ', '.join(f'`{k}`'
+                                         for k in r['pips_missing'][:6]))
+            if r['pips_extra']:
+                diffs.append('site PIPs only in prjxray: '
+                             + ', '.join(f'`{k}`'
+                                         for k in r['pips_extra'][:6]))
+            for k, x, y in r['pips_pair_diff'][:6]:
+                diffs.append(f'`{k}` {x} vs {y}')
+            if diffs:
+                w(f'* `{st}`: ' + '; '.join(diffs))
+        if shared:
+            w('')
+        only_px = sorted(set(pxtypes) - set(ours))
+        if only_px:
+            w('Site types only in prjxray-db: '
+              + ', '.join(only_px[:24])
+              + (f' (+{len(only_px) - 24} more)'
+                 if len(only_px) > 24 else '') + '\n')
+    only_ours = sorted(set(ours) - set(
+        st for f in seen
+        for st in px_sitetypes(pxdb, f)))
+    if thin_fams:
+        w('Checkout families without site_type_*.json (a thin checkout, '
+          'not a real absence of counterparts): '
+          + ', '.join(thin_fams) + '\n')
+    if only_ours:
+        w('Site types only in our export (no prjxray-db counterpart -- '
+          'expected for UltraScale(Plus)): '
+          + ', '.join(only_ours[:24])
+          + (f' (+{len(only_ours) - 24} more)'
+             if len(only_ours) > 24 else '') + '\n')
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('--prjxray-db', required=True)
@@ -707,6 +885,11 @@ def main():
                     help='add a tile connectivity comparison section '
                          '(DIR: our connectivity export, default '
                          '<db>/connectivity)')
+    ap.add_argument('--site-types', nargs='?', const='', default=None,
+                    metavar='DIR',
+                    help='add a site-type comparison section '
+                         '(DIR: our site-type export, default '
+                         '<db>/sitetypes; pilot gate G3-3)')
     args = ap.parse_args()
     os.environ['URAY_BUILD'] = args.build
     sys.path.insert(0, HERE)
@@ -837,11 +1020,22 @@ def main():
         else:
             print(f'no connectivity export {conn_dir}', file=sys.stderr)
 
+    # Site types (--site-types): our export vs prjxray-db (G3-3).
+    st_lines = []
+    if args.site_types is not None:
+        st_dir = args.site_types or os.path.join(dbdir, 'sitetypes')
+        if os.path.isdir(st_dir):
+            st_lines = report_site_types(st_dir, args.prjxray_db,
+                                         devices)
+        else:
+            print(f'no site-type export {st_dir}', file=sys.stderr)
+
     if args.tilegrid_only:
         w('## Tile grid details\n')
         for sec in tg_sections:
             out.extend(sec)
         out.extend(conn_lines)
+        out.extend(st_lines)
         os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
         with open(args.out, 'w') as f:
             f.write('\n'.join(out) + '\n')
@@ -932,6 +1126,7 @@ def main():
     for sec in tg_sections:
         out.extend(sec)
     out.extend(conn_lines)
+    out.extend(st_lines)
     w('## Bit details\n')
     for sec in bit_sections:
         out.extend(sec)

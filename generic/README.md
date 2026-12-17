@@ -22,6 +22,7 @@ the bitstream.
 | Tile grid | `python/tilegrid.py --evidence ... --colmap ...` | `build/db/<arch>/<die>/tilegrid.json` |
 | Bit database | `python/mkdb.py` | `build/db/<arch>/segbits_<tiletype>.db`, `defaults_<tiletype>.db` |
 | Tile connectivity | `tcl/dump_connectivity.tcl`, run by `dump_connectivity.sh`, `python/export_connectivity.py` | `build/meta/connectivity/<die>.txt`, `build/db/<arch>/connectivity/` |
+| Site types / BELs | `tcl/dump_sitetypes.tcl`, run by `dump_sitetypes.sh`, `python/export_sitetypes.py` | `build/meta/sitetypes/<die>.txt`, `build/db/<arch>/sitetypes/` |
 | Checking / decoding | `python/check.py` | undocumented bit report, FASM |
 | Tile grid A/B test | `tg_eval.sh <variant> <die> <tilegrid.json>` (single die DBs, `check.py`, `python/check_cmp.py`) | `build/tilegrid_exp/dbeval/{inst,<variant>}_<die>/` |
 | Bit encoding analysis | `python/explain_bit.py`, `python/bit_xtab.py` (features x bit values table) | stdout |
@@ -432,6 +433,161 @@ Pilot gates (Vivado 2025.2 machine, before publishing):
   tileconn pair diffs); the same run fits the `IS_BUFFERED_*` ->
   `is_pass_transistor` mapping above.
 
+## Site types
+
+The BEL / site-type definitions of an architecture: per site type the
+site pins (with direction), the intra-site site PIPs, the BEL
+inventory (type, `IS_ROUTING`, pin list), the BEL `CONFIG.*`
+properties (default + VALUES) and the BEL pins, exported as
+`site_type_<TYPE>.json` in the prjxray-db schema (the format
+`prjxray/site_type.py` and the old prjuray-db `site_types/` files
+use), plus an additive `bels` field and the `alternate_types` list.
+Structural only -- the timing boundary: site-pin timing models and BEL
+timing arcs already live in `site_timing.json` (Timing data above) and
+are not merged in.
+
+`tcl/dump_sitetypes.tcl` walks `get_sites` over the whole device once,
+groups by `SITE_TYPE` + `ALTERNATE_SITE_TYPES` and dumps up to
+`max-instances` instances per type (default 2 -- the invariance gate
+G3-1 needs >= 2) as one TSV per die,
+`build/meta/sitetypes/<die>.txt` (the record contract is in the TCL
+header; `python/sitetypes.py` parses it).  Alternate site types are
+dumped as their own types by switching one instance with
+`set_property MANUAL_ROUTING` (the `dump_types.tcl` pattern); a
+MANUAL_ROUTING failure on *every* sampled instance of a type stays
+visible as a `sitetype <type> - -1` record and a *partial* failure in
+the record's switch-failures field -- both reported, never silently
+dropped or exported.  The BEL pins are dumped too (`get_bel_pins -of_
+objects`, as `dump_features.tcl` already uses), as `belpin` records
+that validate the site-pip endpoints.
+
+Before the pilot dump, confirm `get_bel_pins` works in the in-memory
+mode (Stage 2's `get_nodes` probe pattern -- the query is proven in
+`dump_features.tcl` / `fuzzers/007-timing`, but not on a US+ part):
+
+```
+printf 'create_project -in_memory -part xcku3p-sfvc784-1-e\n\
+link_design -part xcku3p-sfvc784-1-e\n\
+set s [lindex [get_sites] 0]\n\
+set b [lindex [get_bels -quiet -include_routing_bels -of_objects $s] 0]\n\
+puts "bel $b pins: [llength [get_bel_pins -quiet -of_objects $b]]"\n' \
+    > /tmp/probe_belpin.tcl
+vivado -mode batch -nojournal -log /tmp/probe_belpin.log \
+    -source /tmp/probe_belpin.tcl
+```
+
+A zero / error means the endpoint validation degrades to the
+site-pin-only classification (the exporter reports which class it
+could resolve).
+
+**These are prjxray-schema site files, not the nextpnr `--metadata`
+site_type format.**  A second, incompatible `site_type_<TYPE>.json`
+schema exists -- its site-wire names (e.g. `D5FFMUX_OUT`) and its
+BEL-type taxonomy are modelling choices, not Vivado properties (the
+BEL pins themselves are dumped, above); feeding ours to a
+`bbaexport.py --metadata` consumer crashes its reader.  The published
+README states the distinction; a metadata-format adapter is downstream
+work.  Alongside, `wire_intents.json` is emitted as a *scaffold* (the
+full nextpnr intent table, empty `tiles` -- every wire then resolves to
+`GENERIC`, which is valid but routing-quality-limiting; the US+ intent
+derivation is a follow-up).  Nothing here reuses the `mask_*` name --
+in this ecosystem `mask` means tile bit-ownership.
+
+On a Vivado machine, one die at a time under the memory cap (site
+dumps are cheap -- no per-pip wire queries; 8 GiB is ample).  Record
+the dump wall time on the pilot (the flow quotes measured times for
+the other dumps above): pass 1 issues two collection queries
+(`SITE_TYPE` and `ALTERNATE_SITE_TYPES` over the full `get_sites`); a
+mis-sized batch falls back to ~2xN single-object queries, which the
+pilot timing would expose.
+
+```
+generic/dump_sitetypes.sh [--instances N] [--arch ARCH]
+    [--raw-dir DIR] [--no-export] <die>...
+```
+
+It reads the part from `build/meta/tiles/<die>.tsv`, runs the TCL
+under `vrun.sh sitetype-<die> 8G`, promotes `.tmp` only on exit-0 +
+non-empty output (a crashed dump keeps its `.tmp` for post-mortem),
+and exports with `python/export_sitetypes.py` (unless `--no-export`;
+exit codes propagate).  The exporter is Vivado-free and rerunnable; it
+reduces the instances of each type to one prototype (union of pins /
+PIPs / BELs / CONFIG, directions and BEL types asserted equal --
+conflicts abort; the first instance seeds silently, so a fill note
+always means a LATER instance contributed something), writes
+`build/db/<arch>/sitetypes/site_type_<TYPE>.json` +
+`wire_intents.json` (`--wire-intents`) and the consistency report
+`build/logs/sitetypes_<arch>.md`, and caches per type in `.digests`.
+Options: `--types <regex>` filters the site types, `--no-cache`
+rewrites everything.  Validation in the report: every site pip must
+name a BEL of the inventory, every from/to pin must be a pin of that
+BEL (the dumped `get_bel_pins` inventory) or a site pin -- an
+endpoint in neither class is a problem -- every site pin direction
+must be IN / OUT / INOUT, and every BEL CONFIG default must appear in
+its VALUES.
+
+Pilot gates (Vivado 2025.2 machine, before publishing):
+
+* **G3-1 site-type invariance**: `dump_sitetypes.sh --instances 3` on
+  xcku3p -- every site type's instances reduce without
+  `ConflictError`; the report's fill notes are the evidence (only a
+  LATER instance's contribution produces one, so a clean dump has
+  none), and the census's per-instance count columns expose pins /
+  BELs / PIPs a later instance lacks.
+* **G3-2 census**: per-type BEL / site-PIP counts of the dump against
+  the `nbels` / `nsitepips` of `build/meta/types/<die>.txt`
+  (`dump_types.tcl` sitetype records, same Vivado queries) -- the
+  exporter's census table; any mismatch is an extraction bug.
+  Prerequisite: no script in the repo runs `dump_types.tcl`; produce
+  the file with the part from `build/meta/tiles/<die>.tsv`:
+  `vivado -mode batch -nojournal -source generic/tcl/dump_types.tcl
+  -tclargs <part> build/meta/types/<die>.txt`.
+* **G3-3 Series7 cross-check**: the same TCL + exporter on a Series7
+  die, compared against a prjxray-db checkout with
+  `python/xcheck_prjxray.py --site-types` (per-type `site_pins`
+  name + direction sets and `site_pips` key / from-to diffs; the
+  additive `bels` field is ignored).  US+ types have no prjxray-db
+  counterpart and stay ours-only.
+* **G3-4 US+ spot checks + alternates**: for CLEL_R/CLEM/BRAM/DSP/
+  URAM/CMT site types, hand-compare `report_property` /
+  `get_site_pins` / `get_site_pips` spot lists (one CLEL_R SLICE, one
+  BRAM, the DSP, one URAM288) against the export; settles the actual
+  `SITE_TYPE` strings (the file names depend on them) and whether any
+  site type is edge-split (the `@TOP` tile policy; a genuine split
+  would surface as a G3-1 `ConflictError`, not merge silently).  Also
+  in the same session:
+  * compare `get_bel_pins` NAMEs of one BRAM/DSP/URAM BEL against that
+    BEL's site-pip `FROM_PIN`/`TO_PIN` strings -- the endpoint
+    validation assumes both name the same pin; a US+ hard-block
+    mismatch would flood the NEITHER class of the report;
+  * run `list_property <bel> CONFIG.*` on a US+ BEL to confirm the
+    enumeration coverage on 2025.2 (a missing `.DEFAULT`/`.VALUES`
+    degrades to `-`, which the report's default-in-VALUES check skips);
+  * check `ALTERNATE_SITE_TYPES` values and that the `MANUAL_ROUTING`
+    switch + `reset_property` behave as `dump_types.tcl` assumes on
+    US+ (a type whose switch always fails is reported, not exported).
+* **G3-7 consumer contract**: the exported files parse under the
+  prjxray API semantics (unit-tested in `tests/test_sitetypes.py`),
+  and the site pins referenced by `tile_type_*.json`
+  `sites[].site_pins` exist in the site type with the same direction
+  -- checked by the exporter itself when the Stage 2 connectivity
+  export is present (report section "Site-type join (G3-7)").
+* **G3-8 publish staging**: `export_db.sh <arch> <dir> <commit>`
+  stages `site_type_*.json` + `wire_intents.json` flat (prjxray-db
+  family layout), renders the README table rows (with the metadata
+  collision warning) and leaves the CC0 `COPYING` unchanged.
+
+Known gaps, by design: no nextpnr chipdb can be built from these files
+alone -- the metadata-format inputs that are missing are the
+site-wire *names* (a modelling choice, not a Vivado property) and a
+US+ BEL *taxonomy*; the BEL pins and the BEL-pin-to-site-pin join are
+derivable (above).  The chipdb value lands with the future adapter;
+the prjxray-API-level and G3-3 cross-check value is real today.  Also
+flagged, not fixed (spec 2.4): US+ SDF generation -- the
+`timings/<tiletype>.sdf` cell-timing input bbaexport reads, produced by
+the legacy `fuzzers/007-timing` -- is unaddressed for the new flow
+anywhere; a Stage 5+ concern.
+
 ## Configuration registers and bitstream options
 
 Outside the configuration frames a bitstream is a sequence of type 1/2
@@ -482,4 +638,9 @@ compared the same way (tile grid only).  `--connectivity [DIR]` adds a
 "Tile connectivity" section comparing the connectivity export (see
 above, `DIR` default `<db>/connectivity`) against the prjxray-db
 checkouts: per-type pip / wire counts, per-pip flag diffs and tileconn
-pair diffs -- the G2 validation gate.
+pair diffs -- the G2 validation gate.  `--site-types [DIR]` adds a
+"Site types" section comparing the site-type export (see above, `DIR`
+default `<db>/sitetypes`, both the flat prjxray-db and the old
+prjuray-db `site_types/` layout) per shared site type: `site_pins`
+name + direction sets and `site_pips` key / from-to diffs -- the G3-3
+validation gate (our additive `bels` field is ignored).
