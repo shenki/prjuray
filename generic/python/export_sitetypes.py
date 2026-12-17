@@ -11,7 +11,14 @@ flat by export_db.sh into the prjxray-db family-level layout):
 
 * site_type_<TYPE>.json per site type (prjxray-db schema + the additive
   bels / alternate_types fields, see sitetypes.py; NOT the nextpnr
-  --metadata format -- the published README states the distinction)
+  --metadata format -- the published README states the distinction).
+  site_pins are keyed by the BARE pin name -- the convention of all
+  275 files the schema was verified against (commit b47e478: 234 of
+  prjxray-db-openxc7 + 41 of the old prjuray-db zynqusp/site_types;
+  51336 pin keys, none structured).  The dump's hierarchical
+  <instance>/<pin> sitepin names are stripped per record before
+  reducing (strip_instance_prefixes); instance identity stays in the
+  Stage 2 tile_type export and this report's census / G3-1 evidence
 * wire_intents.json scaffold with --wire-intents (the full intents
   table, empty tiles; wire names for the suggestions come from the
   Stage 2 tile_type_*.json export when it exists)
@@ -45,6 +52,45 @@ URAY_DIR = os.path.dirname(os.path.dirname(HERE))
 BUILD = os.environ.get('URAY_BUILD', os.path.join(URAY_DIR, 'build'))
 
 SAMPLE = 12  # report examples per category
+
+# The hierarchical site-pin NAME of the Stage 2 export
+# (<SITE>_X<col>Y<row>/<pin>, e.g. SLICE_X0Y24/A): the G3-7 join
+# strips it -- the site-type export is bare-keyed (see
+# strip_instance_prefixes).  A bare key never matches the pattern (it
+# would need the _X<col>Y<row>/ structure), so the strip is a no-op on
+# an already-bare Stage 2 export.
+SITE_PREFIX_RE = re.compile(
+    r'^[A-Za-z0-9]+(?:_[A-Za-z0-9]+)*_X[0-9]+Y[0-9]+/')
+
+
+def strip_instance_prefixes(records):
+    """Bare-name the sitepin records: each pin that starts with its own
+    instance name ("BSCAN_X0Y0/CAPTURE" on instance BSCAN_X0Y0 ->
+    "CAPTURE", the exact per-record form of the prjxray-db bare-key
+    convention -- a pin that does not start with its instance name is
+    left untouched).  The stripped keys then merge across the instances
+    of a type in reduce_types, which asserts the direction equality
+    the per-instance keys used to hide (ConflictError on disagreement;
+    G3-1).  Returns (n_stripped, n_bare, n_collapsed): a collapsed key
+    (two sitepin records for one pin of one instance) is a dump
+    anomaly, counted for the report."""
+    out = {}
+    n_stripped = n_bare = n_collapsed = 0
+    for (st, inst, pin), d in records['sitepins'].items():
+        pre = inst + '/'
+        if pin.startswith(pre):
+            bare = pin[len(pre):]
+            n_stripped += 1
+        else:
+            bare = pin
+            n_bare += 1
+        key = (st, inst, bare)
+        if key in out:
+            n_collapsed += 1
+        else:
+            out[key] = d
+    records['sitepins'] = out
+    return n_stripped, n_bare, n_collapsed
 
 
 def read_sitetypes_txt(path):
@@ -139,8 +185,11 @@ def tile_type_site_pin_problems(dbdir, protos):
     """Pilot gate G3-7 (second half): every site pin referenced by the
     Stage 2 connectivity export (tile_type_*.json sites[].site_pins)
     must exist in the site type's site_pins, with the same direction
-    (both exports read the same DIRECTION property).  Site types not
-    exported (--types filter) are skipped; returns a violation list."""
+    (both exports read the same DIRECTION property).  The Stage 2 side
+    keys the pins by the hierarchical NAME (<SITE>_X<col>Y<row>/<pin>);
+    the site-type export is bare-keyed, so the join strips that prefix
+    (SITE_PREFIX_RE) before the lookup.  Site types not exported
+    (--types filter) are skipped; returns a violation list."""
     problems = []
     for path in sorted(glob.glob(os.path.join(dbdir, 'connectivity',
                                               'tile_type_*.json'))):
@@ -154,15 +203,16 @@ def tile_type_site_pin_problems(dbdir, protos):
             for pin, info in s.get('site_pins', {}).items():
                 if info is None:
                     continue
-                d = proto['pins'].get(pin)
+                bare = SITE_PREFIX_RE.sub('', pin, count=1)
+                d = proto['pins'].get(bare)
                 if d is None:
                     problems.append(
-                        f'{tt} {s.get("name")}: site pin {pin} of site '
+                        f'{tt} {s.get("name")}: site pin {bare} of site '
                         f'type {s["type"]} is not in the site type '
                         f'export')
                 elif info.get('direction') != d:
                     problems.append(
-                        f'{tt} {s.get("name")}: site pin {pin} of site '
+                        f'{tt} {s.get("name")}: site pin {bare} of site '
                         f'type {s["type"]}: direction '
                         f'{info.get("direction")} != {d}')
     return problems
@@ -226,6 +276,11 @@ def main():
                     if type_re.match(c[0])],
             parse_problems=list(records['parse_problems']),
         )
+    # The dump's sitepin records carry the hierarchical NAME
+    # (<instance>/<pin>); bare-name them before reducing so the export
+    # follows the published per-type key convention (and reduce_types'
+    # cross-instance direction assertions fire on the merged keys).
+    n_stripped, n_bare, n_collapsed = strip_instance_prefixes(records)
     protos, disagreements = stl.reduce_types(records)
 
     os.makedirs(outdir, exist_ok=True)
@@ -279,6 +334,11 @@ def main():
       '`bels` / `alternate_types` fields -- **not** the nextpnr '
       '`--metadata` site_type schema (spec 2.2.3; feeding them to a '
       'metadata consumer crashes its reader).\n')
+    w(f'Site-pin keys: {n_stripped} record(s) stripped of the dump\'s '
+      'instance prefix (<site>/<pin> -> <pin>, the prjxray-db bare-key '
+      'convention), '
+      + (f'{n_collapsed} collapsed duplicate(s) ' if n_collapsed else '')
+      + f'{n_bare} already bare.\n')
 
     # Alternate-type report (Q12 / Q13).
     failed = sorted(st for st, v in records['sitetypes'].items()

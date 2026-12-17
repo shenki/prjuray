@@ -860,3 +860,107 @@ def test_xcheck_default_output_unchanged(tmp_path, monkeypatch):
         assert b'## Site types' not in out.read_bytes()
     finally:
         sys.modules.pop('dies', None)
+
+
+# ---------------------------------------------------------------------------
+# 8. The bare-key convention: the real dump_sitetypes.tcl writes the
+#    hierarchical <instance>/<pin> NAME of the site pins (build/meta/
+#    sitetypes/xa7s15.txt: `sitepin BSCAN BSCAN_X0Y0 BSCAN_X0Y0/TDO`),
+#    while the published prjxray-db schema keys site_pins per TYPE with
+#    bare names (the 275-file verification corpus -- SCHEMA_DECISION.md).
+#    The export strips each record's own instance prefix before
+#    reducing; the fixtures below stand in for the real dump's form.
+
+
+def _prefixed(text):
+    """Rewrite the sitepin records' pin names to the hierarchical
+    <instance>/<pin> form of the real dump."""
+    out = []
+    for line in text.splitlines():
+        p = line.split('\t')
+        if p and p[0] == 'sitepin':
+            p[3] = p[2] + '/' + p[3]
+        out.append('\t'.join(p))
+    return '\n'.join(out) + '\n'
+
+
+def test_strip_instance_prefixes(dump):
+    r = stl.parse(dump('pref.txt', _prefixed(DUMP)))
+    # The parse sees the hierarchical names verbatim ...
+    assert r['sitepins'][('SLICEM', 'SLICE_X0Y0',
+                          'SLICE_X0Y0/A')] == 'IN'
+    # ... the strip is exact per record (9 sitepin records, all with
+    # their own instance prefix) ...
+    assert exp.strip_instance_prefixes(r) == (9, 0, 0)
+    assert r['sitepins'][('SLICEM', 'SLICE_X0Y0', 'A')] == 'IN'
+    # ... and the stripped keys merge across the instances of a type
+    # into the same prototype as the bare dump, fills included.
+    types, dis = stl.reduce_types(r)
+    proto = types['SLICEM']
+    assert proto['pins'] == {'A': 'IN', 'O': 'OUT', 'CLK': 'IN',
+                             'WDATA': 'IN'}
+    assert any('site pin WDATA filled from another instance' in d
+               for d in dis)
+    # The cross-instance direction assertion fires on the merged keys
+    # (the legacy per-instance keys hid it: distinct dict entries).
+    text = _prefixed(DUMP.replace(
+        _t('sitepin', 'SLICEM', 'SLICE_X1Y0', 'O', 'OUT'),
+        _t('sitepin', 'SLICEM', 'SLICE_X1Y0', 'O', 'IN')))
+    r2 = stl.parse(dump('bad.txt', text))
+    exp.strip_instance_prefixes(r2)
+    with pytest.raises(stl.ConflictError, match='direction'):
+        stl.reduce_types(r2)
+
+
+def test_strip_instance_prefixes_mixed():
+    # A pin that does not start with its OWN instance name is left
+    # untouched (the strip never guesses); two records collapsing onto
+    # one bare pin are a dump anomaly, counted not silently merged.
+    r = stl.empty_records()
+    r['sitepins'] = {
+        ('T', 'S_X0Y0', 'S_X0Y0/A'): 'IN',    # own prefix -> stripped
+        ('T', 'S_X0Y0', 'A'): 'IN',           # collapses onto the above
+        ('T', 'S_X0Y0', 'S_X0Y0/B'): 'OUT',   # own prefix -> stripped
+        ('T', 'S_X0Y0', 'BSCAN_X0Y0/GHOST'): 'IN',   # wrong prefix
+    }
+    assert exp.strip_instance_prefixes(r) == (2, 2, 1)
+    assert ('T', 'S_X0Y0', 'A') in r['sitepins']
+    assert ('T', 'S_X0Y0', 'B') in r['sitepins']
+    assert ('T', 'S_X0Y0', 'BSCAN_X0Y0/GHOST') in r['sitepins']
+
+
+def test_export_cli_prefixed_bare_keys(tmp_path, monkeypatch):
+    # End to end over the real dump's name form: the exported
+    # site_pins are bare-keyed per type, the report carries the strip
+    # census, and the G3-2 census counts are unchanged by the strip.
+    meta, outdir = _run_export(monkeypatch, tmp_path,
+                               text=_prefixed(DUMP))
+    sj = json.load(open(os.path.join(outdir, 'site_type_SLICEM.json')))
+    assert sorted(sj['site_pins']) == ['A', 'CLK', 'O', 'WDATA']
+    assert sj['site_pins']['WDATA'] == {'direction': 'IN'}
+    report = open(meta / 'logs' / 'sitetypes_TestArch.md').read()
+    assert '9 record(s) stripped' in report
+    assert '0 already bare' in report
+    assert '## Die xctest' in report
+
+
+def test_export_g37_join_prefixed(tmp_path, monkeypatch):
+    # The Stage 2 side keys the pins by the hierarchical NAME (its own
+    # export convention, not an owned file): the join strips the
+    # prefix before the lookup -- clean on agreement, bare-named
+    # problems on disagreement.
+    good = [{'name': 'X0Y0', 'prefix': 'SLICE', 'type': 'SLICEM',
+             'site_pins': {
+                 'SLICE_X0Y0/A': {'wire': 'W1', 'direction': 'IN'},
+                 'SLICE_X0Y0/CLK': {'wire': 'W2', 'direction': 'IN'}}}]
+    meta, _ = _run_export(monkeypatch, tmp_path, conn_sites=good)
+    report = open(meta / 'logs' / 'sitetypes_TestArch.md').read()
+    assert 'Every site pin referenced by the Stage 2' in report
+    bad = [{'name': 'X0Y0', 'prefix': 'SLICE', 'type': 'SLICEM',
+            'site_pins': {'SLICE_X0Y0/O': {'wire': 'W3',
+                                           'direction': 'IN'}}}]
+    meta, _ = _run_export(monkeypatch, tmp_path / 'b', conn_sites=bad)
+    report = open(meta / 'logs' / 'sitetypes_TestArch.md').read()
+    assert 'site pin O of site type SLICEM: direction IN != OUT' \
+        in report
+
