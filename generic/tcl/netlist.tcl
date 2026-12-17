@@ -586,9 +586,18 @@ proc nl_fix_dangling {} {
 # loop can only answer by removing DSPs.  Before placing, such pins are
 # found in bulk: the non-cascade IN pins of the DSP48E2 cells, minus
 # (a) pins with no net (fresh state) and (b) IN pins on nets without a
-# leaf OUT driver (built state, macro-internal nets).  Constant nets
-# (nl_const0/nl_const1 by the repair code's name idiom, plus any
-# GROUND/POWER TYPE) are excluded from (b): their driver pins are not
+# leaf OUT driver (built state, macro-internal nets).  The bulk
+# driven-net mapping under-reports (probe4 v2, live-Vivado evidence on
+# the 4-DSP small design: ~46% of the cleanly-driven nets were missing
+# from it while per-net queries on exactly those nets found their
+# drivers -- the in-Vivado mechanism is unresolved, so the fix is
+# structural: every candidate net (exclusions passed, missing from the
+# bulk-driven dict) gets a per-net leaf-OUT query before flagging, and
+# only nets that genuinely lack a driver contribute).  Constant nets
+# (nl_const0/nl_const1 by the repair code's name idiom -- the belt
+# that holds when the TYPE query fails -- plus any GROUND/POWER TYPE
+# via a COLLECTION query: the NAME-STRING form fails in this Vivado,
+# probe4 v2 17-161) are excluded from (b): their driver pins are not
 # leaf-visible (pilot evidence -- the s6 scan flagged ~36.5k
 # constant-tie pins as driverless), and tying to them IS the intended
 # connection, so they must never classify as floating.  Cascade pins
@@ -605,9 +614,10 @@ proc nl_fix_dangling {} {
 # means a malfunctioning scan (a correct generator floats ~0, a broken
 # one floats ~N) -- log "dspfloat-suspect F of N" and skip the tie.
 # Otherwise "dspfloat N" (nonzero = generator bug), plus a per-run
-# "dspfloat-scan <ms> ms nets=<n>" timing line (the F2 measurement the
-# pilots collect; the nets=0-with-DSPs anomaly and the fallback path
-# name themselves).  Every collection-consuming call is guarded: an
+# "dspfloat-scan <ms> ms nets=<n> cands=<k>" timing line (the F2
+# measurement the pilots collect; cands = candidate nets, counted
+# pre-verification; the nets=0-with-DSPs anomaly and the fallback
+# path name themselves).  Every collection-consuming call is guarded: an
 # empty collection skips its class instead of throwing.
 proc nl_fix_dsp_float {} {
     # CASCADE_PINS of gen_design.py (the pattern the experiments used).
@@ -619,6 +629,7 @@ proc nl_fix_dsp_float {} {
     set nnames [list]
     set nnc 0
     set usedfb 0
+    set ncand 0
     set dsps [get_cells -quiet -filter {REF_NAME == DSP48E2}]
     set ndsp [llength $dsps]
     if {$ndsp} {
@@ -690,34 +701,41 @@ proc nl_fix_dsp_float {} {
         }
         # Constant nets never classify as floating (their driver pins
         # are not leaf-visible; tying to them IS the intended
-        # connection): excluded by name idiom plus a best-effort bulk
-        # TYPE query -- a merged constant net may carry a different
-        # name, and a failing TYPE query leaves the name exclusion
-        # (which is sufficient on its own).
+        # connection): excluded by name idiom plus a bulk TYPE query
+        # -- a merged constant net may carry a different name.  The
+        # query takes the net COLLECTION: the NAME-STRING form fails
+        # in this Vivado (probe4 v2, 17-161), so a failing query
+        # leaves ground empty and the name idiom is the fallback belt.
         set ground [dict create]
         if {[llength $nets]} {
             set tyes [list]
-            if {![catch { set tyes [get_property TYPE $nnames] }]} {
+            if {![catch { set tyes [get_property TYPE $nets] }]} {
                 foreach nm $nnames t $tyes {
                     if {$t in {GROUND POWER}} { dict set ground $nm 1 }
                 }
             }
         }
-        # IN pins of the driverless nets (objects): the per-net query
-        # is the generator-bug path (normally zero nets).
+        # Candidate nets (exclusions passed, missing from the bulk
+        # dseen) get a per-net leaf-OUT verification before flagging:
+        # the bulk chain under-reports (probe4 v2), so only nets that
+        # genuinely lack a driver are generator-bug candidates.  Their
+        # IN pins are the tie path (normally zero nets).
         foreach n $nets nm $nnames {
             if {$nm in {nl_const0 nl_const1}} continue
             if {[dict exists $ground $nm]} continue
-            if {![dict exists $dseen $nm]} {
-                set ip [get_pins -quiet -of_objects $n \
-                                        -filter {DIRECTION == IN}]
-                if {[llength $ip]} { lappend float {*}$ip }
-            }
+            if {[dict exists $dseen $nm]} continue
+            incr ncand
+            set lp [get_pins -quiet -leaf -of_objects $n \
+                                          -filter {DIRECTION == OUT}]
+            if {[llength $lp]} continue
+            set ip [get_pins -quiet -of_objects $n \
+                                    -filter {DIRECTION == IN}]
+            if {[llength $ip]} { lappend float {*}$ip }
         }
     }
     set ms [expr {[clock milliseconds] - $t0}]
     set nn [llength $nets]
-    set line "dspfloat-scan $ms ms nets=$nn"
+    set line "dspfloat-scan $ms ms nets=$nn cands=$ncand"
     if {$usedfb} { append line " fallback" }
     if {!$nn && $ndsp && $nnc} {
         # (Bulk nets empty despite pins existing: logged for triage.)
