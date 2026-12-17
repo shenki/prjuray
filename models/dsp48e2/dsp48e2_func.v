@@ -1,3 +1,4 @@
+// Copyright 2020-2026 F4PGA Authors
 // dsp48e2_func.v — behavioural DSP48E2 functional model (prjuray).
 //
 // Port/parameter surface: AMD XilinxUnisimLibrary DSP48E2.v, Vivado 2020.1
@@ -173,7 +174,7 @@ module dsp48e2_func #(
     if ((AREG == 0 || AREG == 1) && AREG != ACASCREG)
       begin
         $display("dsp48e2_func: AREG=%0d requires ACASCREG=%0d",
-                 AREG, AREG);
+                 AREG, ACASCREG);
         $finish;
       end
     if (AREG == 2 && ACASCREG == 0)
@@ -184,7 +185,7 @@ module dsp48e2_func #(
     if ((BREG == 0 || BREG == 1) && BREG != BCASCREG)
       begin
         $display("dsp48e2_func: BREG=%0d requires BCASCREG=%0d",
-                 BREG, BREG);
+                 BREG, BCASCREG);
         $finish;
       end
     if (BREG == 2 && BCASCREG == 0)

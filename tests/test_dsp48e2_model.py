@@ -127,6 +127,21 @@ def _prims_props():
     return props
 
 
+def _prims_defaults():
+    """{param: default-value string | None} from the prop lines' FIRST
+    brace field (empty field = no prims default: the vector params)."""
+    defaults = {}
+    with open(PRIMS) as f:
+        for line in f:
+            m = re.match(r'prop DSP48E2 ([A-Z_0-9]+) ', line)
+            if not m:
+                continue
+            fields = _brace_fields(line[m.end():])
+            if fields:
+                defaults[m.group(1)] = fields[0].strip() or None
+    return defaults
+
+
 def _brace_fields(text):
     """First two brace-delimited fields of a prop line's tail."""
     fields = []
@@ -229,11 +244,31 @@ def test_legality_fixture_matches_prims_props():
     assert checked == 46
 
 
+@needs_prims
 def test_legality_fixture_defaults():
-    """DEFAULT_VALUES mirror the prims default column where present."""
+    """DEFAULT_VALUES carry the actual prims default values (not just
+    well-typed placeholders), and the mapping module's UNISIM_DEFAULTS
+    table — check_legality's missing-key resolution — agrees with it."""
+    prims_defaults = _prims_defaults()
     for name, domain in fixture.DEFAULT_VALUES.items():
         # defaults are scalar enumerations in the prims file
-        assert isinstance(domain, list), name
+        assert isinstance(domain, list) and len(domain) == 1, name
+        assert prims_defaults.get(name) == domain[0], (
+            '%s: prims default %r != fixture %r'
+            % (name, prims_defaults.get(name), domain[0]))
+    # the prims default column is empty exactly for the 15 vector
+    # IS_*_INVERTED params (the model's parameter default is the reset
+    # value); they are deliberately absent from DEFAULT_VALUES
+    undef = sorted(set(fixture.LEGAL_VALUES) - set(fixture.DEFAULT_VALUES))
+    assert len(undef) == 15, undef
+    assert all(n.startswith('IS_') and n.endswith('_INVERTED')
+               for n in undef), undef
+    for n in undef:
+        assert prims_defaults.get(n) is None, n
+    # the mapping module's unisim defaults table (the shared legality
+    # oracle's missing-key resolution) matches the fixture exactly
+    assert {k: v[0] for k, v in fixture.DEFAULT_VALUES.items()} \
+        == p2f.UNISIM_DEFAULTS
 
 
 def test_check_legality_unisim_drcs():
@@ -254,6 +289,33 @@ def test_check_legality_unisim_drcs():
     assert p2f.check_legality(dict(base, AMULTSEL='B'))
     assert p2f.check_legality(dict(base, USE_SIMD='ONE32'))
     assert not p2f.check_legality(dict(base, AMULTSEL='AD'))
+
+
+def test_check_legality_partial_dicts():
+    """Missing keys resolve to their unisim 2020.1 defaults BEFORE the
+    DRC rules evaluate (the predicate's docstring contract: every
+    missing key takes its `parameter ... = ...` default, as unisim
+    elaboration does)."""
+    # all-defaults direction: unisim defaults are (AREG,ACASCREG)=
+    # (1,1), (BREG,BCASCREG)=(1,1), USE_MULT=MULTIPLY, MREG=1 -> legal
+    assert p2f.check_legality({}) == []
+    # missing key that completes an illegal combination: AREG=0 given,
+    # ACASCREG missing -> default 1 -> pair (0,1) is illegal
+    errs = p2f.check_legality({'AREG': '0'})
+    assert errs and any('AREG/ACASCREG' in e for e in errs), errs
+    # B-side mirror: BCASCREG=2 given, BREG missing -> default 1 ->
+    # pair (1,2) is illegal
+    errs = p2f.check_legality({'BCASCREG': '2'})
+    assert errs and any('BREG/BCASCREG' in e for e in errs), errs
+    # the reviewer's case: USE_MULT=NONE with MREG missing -> the
+    # unisim default MREG=1 fires the -6 DRC
+    errs = p2f.check_legality({'USE_MULT': 'NONE'})
+    assert any('MREG' in e for e in errs), errs
+    # ... and the same partial dict made legal by the explicit MREG
+    assert p2f.check_legality({'USE_MULT': 'NONE', 'MREG': '0'}) == []
+    # defaulted keys never produce false positives (MREG=0 is in its
+    # domain; USE_MULT keeps its MULTIPLY default)
+    assert p2f.check_legality({'MREG': '0'}) == []
 
 
 def test_table_covers_all_cell_params():
@@ -419,9 +481,10 @@ def test_corpus_pair_coverage_by_table():
 
 
 def test_no_isc_contamination():
-    """License hygiene: every track file carries the Apache-2.0 SPDX
-    header and no ISC license text (repo convention; attributive
-    mentions of ISC prior art are fine, license boilerplate is not)."""
+    """License hygiene: every track file carries the repo's Copyright
+    (F4PGA Authors) + Apache-2.0 SPDX headers and no ISC license text
+    (repo convention; attributive mentions of ISC prior art are fine,
+    license boilerplate is not)."""
     bad = []
     for root, _dirs, files in os.walk(MODEL_DIR):
         for name in files:
@@ -430,6 +493,9 @@ def test_no_isc_contamination():
             path = os.path.join(root, name)
             with open(path, errors='replace') as f:
                 text = f.read()
+            if not re.search(r'Copyright \d{4}-\d{4} F4PGA Authors',
+                             text):
+                bad.append(path + ' (missing F4PGA Authors header)')
             if 'SPDX-License-Identifier: Apache-2.0' not in text:
                 bad.append(path + ' (missing SPDX)')
             if re.search(r'INTERNET SYSTEMS CONSORTIUM|PERMISSION TO '

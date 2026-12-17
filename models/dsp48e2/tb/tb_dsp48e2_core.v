@@ -1,3 +1,4 @@
+// Copyright 2020-2026 F4PGA Authors
 // tb_dsp48e2_core.v — golden-diff core (prjuray DSP48E2 model track).
 //
 // Rung-1 harness pattern: Yosys techlibs/xilinx/tests/test_dsp_model.sh

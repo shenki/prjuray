@@ -209,10 +209,35 @@ SIMD_MULT = {
 }
 
 
+# unisim 2020.1 parameter defaults (DSP48E2.v `parameter ... = ...`
+# lines, 2020-07-22 commit — identical to the fixture DEFAULT_VALUES,
+# which mirror the prims default column).  Every missing key resolves
+# to its default BEFORE the DRC rules evaluate, as unisim elaboration
+# does.  The 15 vector IS_*_INVERTED params are omitted: their unisim
+# defaults are all-zero sized constants and their full n-bit space is
+# legal, so they can never contribute a violation.
+UNISIM_DEFAULTS = {
+    "ACASCREG": "1", "ADREG": "1", "ALUMODEREG": "1", "AMULTSEL": "A",
+    "AREG": "1", "AUTORESET_PATDET": "NO_RESET",
+    "AUTORESET_PRIORITY": "RESET", "A_INPUT": "DIRECT",
+    "BCASCREG": "1", "BMULTSEL": "B", "BREG": "1", "B_INPUT": "DIRECT",
+    "CARRYINREG": "1", "CARRYINSELREG": "1", "CREG": "1", "DREG": "1",
+    "INMODEREG": "1", "MASK": "48'h3FFFFFFFFFFF", "MREG": "1",
+    "OPMODEREG": "1", "PATTERN": "48'h000000000000",
+    "PREADDINSEL": "A", "PREG": "1", "RND": "48'h000000000000",
+    "SEL_MASK": "MASK", "SEL_PATTERN": "PATTERN",
+    "USE_MULT": "MULTIPLY", "USE_PATTERN_DETECT": "NO_PATDET",
+    "USE_SIMD": "ONE48", "USE_WIDEXOR": "FALSE",
+    "XORSIMD": "XOR24_48_96",
+}
+
+
 def check_legality(params):
-    """Violation list for one param dict (missing key = unisim default;
-    values compared as strings).  Empty list == legal cross-product
-    member.  Mirrors the unisim 2020.1 attribute DRCs exactly:
+    """Violation list for one param dict.  Every missing key resolves
+    to its unisim 2020.1 default (UNISIM_DEFAULTS) BEFORE the rules
+    evaluate — unisim elaboration semantics — and values are compared
+    as strings.  Empty list == legal cross-product member.
+    Mirrors the unisim 2020.1 attribute DRCs exactly:
       - AREG/ACASCREG and BREG/BCASCREG pair rules
       - USE_MULT=NONE requires MREG=0
       - per-parameter legal value domains (FAMILIES tables)
@@ -222,6 +247,8 @@ def check_legality(params):
     tests/test_gen_design_dsp.py for the flow-level checker)."""
     errs = []
     p = {k: str(v) for k, v in params.items()}
+    for _name, _default in UNISIM_DEFAULTS.items():
+        p.setdefault(_name, _default)
 
     def g(name):
         return p.get(name)
@@ -232,7 +259,7 @@ def check_legality(params):
     if (g("BREG"), g("BCASCREG")) not in REG_CASC_PAIRS:
         errs.append("BREG/BCASCREG pair (%s,%s)" %
                     (g("BREG"), g("BCASCREG")))
-    if g("USE_MULT") == "NONE" and g("MREG") not in (None, "0"):
+    if g("USE_MULT") == "NONE" and g("MREG") != "0":
         errs.append("USE_MULT=NONE requires MREG=0")
     # value domains via the family tables
     for name in DSP_PARAMS:
@@ -304,7 +331,7 @@ def features_to_params(lines):
 
 
 if __name__ == "__main__":
-    # smoke: table coverage vs the 39-param surface
+    # smoke: table coverage vs the 46-param surface
     missing = [n for n in DSP_PARAMS
                if not any(n in FAMILIES.get(f, {})
                           for f in PARAM_FAMILY.get(n, ()))]

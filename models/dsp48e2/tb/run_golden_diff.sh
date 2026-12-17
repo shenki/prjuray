@@ -19,7 +19,15 @@
 #
 # Usage:
 #   ./run_golden_diff.sh [case-substring-filter]
-#   UNISIM_DIR=... ICARUS_BIN=... ./run_golden_diff.sh
+#
+# Environment (all optional; every fallback below is this machine's
+# Stage-1 layout — any other host just sets the env vars):
+#   IVERILog | ICARUS_BIN  Icarus compiler (else: iverilog on PATH)
+#   VVP                    vvp runner (else: next to iverilog, else PATH)
+#   UNISIM_DIR             dir with DSP48E2.v + ../glbl.v
+#                          (fallback: /tmp/opencode/priorart/unisimlib/...)
+#   GOLDEN_WORK            work/log directory
+#                          (fallback: /tmp/opencode/dsp48stage1/golden)
 #
 # Exit: 0 when every selected case prints GOLDEN_PASS.
 
@@ -29,8 +37,11 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/../../.." && pwd)
 MODEL="$REPO/models/dsp48e2/dsp48e2_func.v"
 CORE="$HERE/tb_dsp48e2_core.v"
+# env-overridable; the fallback is this machine's Stage-1 work dir
 WORK=${GOLDEN_WORK:-/tmp/opencode/dsp48stage1/golden}
 
+# env-overridable; the fallback is the clean-license unisim clone this
+# track was planned against (see header)
 UNISIM_DIR=${UNISIM_DIR:-/tmp/opencode/priorart/unisimlib/verilog/src/unisims}
 REF_DSP="$UNISIM_DIR/DSP48E2.v"
 REF_GLBL="$UNISIM_DIR/../glbl.v"
