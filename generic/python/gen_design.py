@@ -140,20 +140,65 @@ def _fix_bram_clocks(p, rng):
 
 
 def _fix_dsp48e1(p, rng):
-    """Legal register / cascade register pairs (UG479): AREG 0 -> ACASCREG
+    """Legal DSP48E1 parameter combinations (UG479): AREG 0 -> ACASCREG
     0, 1 -> 1, 2 -> 1 or 2 (same for B); illegal pairs end up at a
-    Vivado chosen value, starving the AREG=2/ACASCREG=1 bit."""
+    Vivado chosen value, starving the AREG=2/ACASCREG=1 bit.  TWO24 /
+    FOUR12 bypass the multiplier (USE_MULT NONE), MREG must be 0 then
+    (UNISIM DSP48E1-10), and OPMODEREG must equal CARRYINSELREG.
+    Absent keys mean the primitive default (AREG = BREG = 1, so an
+    absent AREG with ACASCREG 0 / 2 would be an illegal pair too)."""
     for port in 'AB':
-        reg = p.get(f'{port}REG')
-        if reg is None:
-            continue
+        reg = p.get(f'{port}REG', '1')
         casc = {'0': '0', '1': '1'}.get(reg) or rng.choice(['1', '2'])
         p[f'{port}CASCREG'] = casc
+    if p.get('USE_SIMD') in ('TWO24', 'FOUR12'):
+        p['USE_MULT'] = 'NONE'
+    if p.get('USE_MULT') == 'NONE':
+        p['MREG'] = '0'
+    o, c = p.get('OPMODEREG', '1'), p.get('CARRYINSELREG', '1')
+    if o != c:
+        if rng.random() < 0.5:
+            p['OPMODEREG'] = c
+        else:
+            p['CARRYINSELREG'] = o
+
+
+def _fix_dsp48e2(p, rng):
+    """Legal DSP48E2 parameter combinations (UG579 Table 3-3, UNISIM
+    assertions): register / cascade register pairs (AREG 0 -> ACASCREG
+    0, 1 -> 1, 2 -> 1 or 2; same for B), USE_SIMD TWO24 / FOUR12
+    forbid the multiplier (USE_MULT NONE), MREG must be 0 when the
+    multiplier is off (UNISIM DSP48E2-6), and OPMODEREG must equal
+    CARRYINSELREG (UG579 chapter 2).  Independent random values are
+    illegal ~96% of the time; illegal pairs end up at a Vivado chosen
+    value, starving the bits (as DSP48E1 did in 1a532e0).  Absent keys
+    mean the primitive default (AREG = BREG = 1)."""
+    # Register / cascade register pairs.
+    for port in 'AB':
+        reg = p.get(f'{port}REG', '1')
+        casc = {'0': '0', '1': '1'}.get(reg) or rng.choice(['1', '2'])
+        p[f'{port}CASCREG'] = casc
+    # TWO24 / FOUR12 forbid the multiplier (set even when USE_MULT was
+    # not randomised).
+    if p.get('USE_SIMD') in ('TWO24', 'FOUR12'):
+        p['USE_MULT'] = 'NONE'
+    # MREG must be 0 when the multiplier is not used.
+    if p.get('USE_MULT') == 'NONE':
+        p['MREG'] = '0'
+    # OPMODEREG and CARRYINSELREG must be identical; one of the two
+    # gives way at random (the fixup must keep both values varied).
+    o, c = p.get('OPMODEREG', '1'), p.get('CARRYINSELREG', '1')
+    if o != c:
+        if rng.random() < 0.5:
+            p['OPMODEREG'] = c
+        else:
+            p['CARRYINSELREG'] = o
 
 
 # Per primitive adjustment of random parameters to legal combinations.
 PARAM_FIXUPS = {
     'DSP48E1': _fix_dsp48e1,
+    'DSP48E2': _fix_dsp48e2,
     'RAMB18E1': _fix_bram_clocks, 'RAMB36E1': _fix_bram_clocks,
     'FIFO18E1': _fix_bram_clocks, 'FIFO36E1': _fix_bram_clocks,
     'RAMB18E2': _fix_bram_clocks, 'RAMB36E2': _fix_bram_clocks,
@@ -1059,6 +1104,108 @@ def recipe_hard(d, site, ref, pconn=0.6):
                 d.add_source(full, site)
 
 
+def recipe_dsp48e2(d, site, ref):
+    """DSP48E2 with legal, deliberately swept parameters.
+
+    Constrained groups are drawn uniformly over their legal sets so
+    every value reaches the bitstream across designs (the structured
+    sweep also keeps the fixup from mattering here): (USE_SIMD,
+    USE_MULT) over the 5 legal pairs and (A|B)REG / (A|B)CASCREG over
+    {(0,0), (1,1), (2,1), (2,2)} (UG579 Table 3-3).  Everything else
+    is random via random_params (with _fix_dsp48e2).  Pins as in
+    recipe_hard for DSP48: CLK from a global clock, cascade pins
+    floating (dedicated column routes), 30% of the connected data pins
+    tied to DSP_VCC / DSP_GND, the rest with random fabric drivers.
+    DSP outputs are wide and heavy fanout, so they are sourced at 0.3
+    (sparser than recipe_hard's 0.6) to keep the net count low.
+
+    Pilot checklist: grep nl.log for parameter override / conflict
+    warnings on the swept combos (SIMD x multiplier, MREG,
+    OPMODEREG / CARRYINSELREG).  Enforcing the register / cascade pairs
+    is proven necessary by the DSP48E1 precedent (commit 1a532e0); if
+    the pilot shows Vivado does NOT enforce the SIMD / MREG /
+    OPMODEREG rules (combos illegal per the docs survive to the
+    bitstream), consider relaxing those fixup rules to recover the
+    reachable bit combinations."""
+    rng = d.rng
+    if site in d.sites_used:
+        return
+    d.sites_used.add(site)
+    props = d.random_params(ref)
+    # Structured sweep of the constrained groups (one legal pair each).
+    props['USE_SIMD'], props['USE_MULT'] = rng.choice([
+        ('ONE48', 'MULTIPLY'), ('ONE48', 'DYNAMIC'), ('ONE48', 'NONE'),
+        ('TWO24', 'NONE'), ('FOUR12', 'NONE')])
+    props['AREG'], props['ACASCREG'] = rng.choice(
+        [('0', '0'), ('1', '1'), ('2', '1'), ('2', '2')])
+    props['BREG'], props['BCASCREG'] = rng.choice(
+        [('0', '0'), ('1', '1'), ('2', '1'), ('2', '2')])
+    if props['USE_MULT'] == 'NONE':
+        # (UNISIM DSP48E2-6: already implied by the sweep + the fixup.)
+        props['MREG'] = '0'
+    props['CARRYINSELREG'] = props.get('OPMODEREG', '1')
+    n = d.cell(ref, site, None, props)
+    for dr, pin in pins_of(d.prims, ref):
+        full = f'{n}/{pin}'
+        if CASCADE_PINS.search(pin):
+            continue                      # dedicated cascades: floating
+        if dr == 'IN':
+            if pin == 'CLK':
+                d.add_sink(full, site, 'clock', hard=True)
+            elif rng.random() < 0.6:      # recipe_hard pconn for DSP48
+                if rng.random() < 0.3:
+                    d.tie(full, int(rng.random() < 0.7))
+                else:
+                    d.add_sink(full, site, 'data', hard=True)
+        elif rng.random() < 0.3:
+            d.add_source(full, site)
+
+
+def recipe_cmac(d, site, ref):
+    """CMACE4 LOCed on the die's CMAC tile with random CTL_* generics
+    (the tile's configuration bits are essentially these generics),
+    TX_CLK / RX_CLK from a global clock, DRP_CLK and the resets tied
+    low, everything else floating.  No GT integration: the bitstream
+    does not depend on the serdes connections (those are dynamic pins);
+    functional correctness is irrelevant for bit documentation.
+
+    GO/NO-GO (pending, no Vivado on the development machine): UG974
+    v2020.2 p. 247 says the CMACE4 is "not intended to be instantiated
+    ... outside of AMD-generated IP", so a pilot round must decide:
+    run_designs.py --die xcku3p --tag cmac1 --seeds 1:24 --jobs 4
+    --reuse 1 -- --focus '^CMACE4$' --density 0.01, then check
+    design.meta (CMACE4:1), nl.log (no locerr/placeerr/removal naming
+    CMACE4 and no properr on the CTL_* set_property calls) and
+    design.features.gz (CTL_* cfg lines varying across seeds).  GO =
+    >=50% of the pilot designs keep the cell -> volume round + DB
+    rebuild.  NO-GO = Vivado removes the cell -> defer CMAC and (only
+    for connection-related failures) Stage 2: full GT quad integration
+    from a Vivado cmac_usplus netlist (PG203 pp. 46-48, 86).
+    DSP48E2 is unaffected either way."""
+    if site in d.sites_used:
+        return
+    d.sites_used.add(site)
+    # Random CTL_* vectors; SIM_* skipped, the sim-only test-mode
+    # generics skipped too (their effect on place/bitgen is unverified).
+    props = d.random_params(ref, skip=('TEST_MODE_PIN_CHAR',
+                                       'CTL_TEST_MODE_PIN_CHAR'))
+    n = d.cell(ref, site, None, props)
+    for dr, pin in pins_of(d.prims, ref):
+        if dr != 'IN':
+            continue                  # outputs stay unconnected
+        full = f'{n}/{pin}'
+        if pin in ('TX_CLK', 'RX_CLK'):
+            d.add_sink(full, site, 'clock', hard=True)
+        elif pin == 'DRP_CLK' or pin.startswith('RX_SERDES_CLK') or \
+                pin in ('TX_RESET', 'RX_RESET') or \
+                pin.startswith('RX_SERDES_RESET'):
+            # DRP unused (PG203: tie DRP_CLK to GND); resets
+            # de-asserted; lane clocks idle.
+            d.tie(full, 0)
+        # CTL_* controls, LBUS data, serdes, RSFEC bypass, DRP data:
+        # floating.
+
+
 _SITE_IDX = re.compile(r'^(.*)_X(\d+)Y(\d+)$')
 
 
@@ -1313,6 +1460,8 @@ HARD_RECIPES = {
     'GTYE4_CHANNEL': recipe_gt, 'GTYE4_COMMON': recipe_gt,
     'IBUFDS_GTE2': recipe_gt, 'BUFG_GT': recipe_gt,
     'BUFG_GT_SYNC': recipe_gt,
+    'DSP48E2': recipe_dsp48e2,
+    'CMACE4': recipe_cmac,
 }
 for _a in CONFIG_PRIMS.values():
     for _r, _ in _a:
