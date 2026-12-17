@@ -9,7 +9,7 @@ The bit database records, for each tile type, which configuration bits belong
 to which named feature.  It is the central documentation artefact and the
 input to downstream tools (nextpnr, VTR, F4PGA flows).  The feature names
 are also the FASM naming layer -- the interchange text format and the
-disassembly tooling on top of these names are specified in
+bidirectional tooling on top of these names are specified in
 :doc:`/format/fasm`.
 
 File formats
@@ -148,6 +148,13 @@ Export
 :source:`generic/python/export_db.py` exports the generated database into
 ``database/generic/<arch>/`` with ``devices.json`` mapping device/part to
 ``{arch, die}``.
+
+:source:`generic/python/export_required_features.py` derives the per-die
+``required_features.fasm`` (the always-on features a writer must not clear)
+and the ``required_bits_<die>.txt`` raw-bits sidecar (the baseline bits no
+feature explains) from each die's baseline; ``generic/export_db.sh`` stages
+both into the published tree when present.  The assembly tooling that
+consumes them is :doc:`/format/fasm`.
 
 See Also
 ========

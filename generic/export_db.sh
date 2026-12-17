@@ -35,6 +35,17 @@ for d in "$db"/*/; do
     dies+=("$die")
     mkdir -p "$out/$die"
     cp -p "$d/tilegrid.json" "$d/colmap.json" "$out/$die/"
+    # Required features (generic/python/export_required_features.py):
+    # the per-die required_features.fasm + required_bits_<die>.txt
+    # raw-bits sidecar derived from the die baseline (spec 5B, gate
+    # G5-6).  Absent when the export has not been run for this
+    # architecture.
+    if [ -f "$d/required_features.fasm" ]; then
+        cp -p "$d/required_features.fasm" "$out/$die/"
+    fi
+    if [ -f "$d/required_bits_$die.txt" ]; then
+        cp -p "$d/required_bits_$die.txt" "$out/$die/"
+    fi
 done
 # Tile connectivity (generic/dump_connectivity.sh + export_connectivity.py):
 # arch-level tile_type_*.json / tileconn.json, per-die tileconn and the
@@ -217,6 +228,17 @@ if npins:
         'the old prjuray-db dropped them silently) are counted in the '
         'export report, not exported |\n'
     ).format(npins=npins)
+nreq = len(glob.glob(os.path.join(out, '*', 'required_features.fasm')))
+reqrows = ''
+if nreq:
+    reqrows = (
+        '| `<die>/required_features.fasm` ({nreq} files) | per die: '
+        'the always-on features derived from the die baseline '
+        '(export_required_features.py) -- the features a bitstream '
+        'writer must not clear -- plus the `required_bits_<die>.txt` '
+        'raw-bits sidecar of the baseline bits no feature explains '
+        '(fasm2frames applies it as a defaults-like layer) |\n'
+    ).format(nreq=nreq)
 readme = f"""# prjuray-db-{arch.lower()}: {arch} bit database
 
 Bitstream documentation database for the AMD (Xilinx) {arch} dies available
@@ -239,7 +261,7 @@ send reports and changes to the Project U-Ray repository.
 | `registers.db`, `registers.txt` | configuration register settings (`BITSTREAM.*` properties) |
 | `<die>/tilegrid.json` | per die: every tile with its type, grid position and bit ranges (frame base address, frame count, bit offset and bit count within the frames) |
 | `<die>/colmap.json` | per die: grid column to frame column map |
-""" + connrows + siterows + muxrows + wirerows + pinrows + """
+""" + connrows + siterows + muxrows + wirerows + pinrows + reqrows + """
 
 Tile types found only at the bottom and top edge of a clock region row, which
 have a different layout at each edge, split into two types: the top instances

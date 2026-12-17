@@ -12,10 +12,10 @@ them preserves validity, and an empty file describes the platform's
 *default* bitstream.  This chapter is the FASM **naming layer** of the
 prjuray databases: how configuration features map to FASM lines, the
 dialect decision for the UltraScale/UltraScale+ vocabulary, and the
-disassembly tooling -- :source:`generic/python/fasmnames.py` (the
-library) and :source:`generic/python/bit2fasm.py` (the CLI).  Assembly
-(FASM -> frames) is a later stage; this chapter specifies the text
-format and the disassembly direction.
+bidirectional tooling -- :source:`generic/python/fasmnames.py` (the
+library), :source:`generic/python/bit2fasm.py` (disassembly) and
+:source:`generic/python/fasm2frames.py` with its library
+:source:`generic/python/fasmasm.py` (assembly).
 
 .. _FASM: https://github.com/chipsalliance/fasm
 
@@ -89,7 +89,7 @@ vocabulary underneath it is UltraScale(+) naming:
      - all-zero; per-part ``required_features.fasm``
      - **non-zero**: ``defaults_<type>.db`` per tile type (see below);
        the ``required_features`` equivalent is derived from the per-die
-       ``baseline_crc.bit`` (later stage)
+       ``baseline_crc.bit`` (the Assembly section's export)
    * - Cross-tile effects
      - STEPDOWN / PUDC_B assembler hacks
      - none at the name level
@@ -259,14 +259,16 @@ for the FASM text:
   precise rule: **default bits are omitted from the *set accounting*
   (the report's set-bit counts), features are never omitted** -- every
   decoded feature line stays in the text whatever its bits are;
-* an assembler (later stage) must materialize defaults for every
-  untouched tile region and needs defaults-aware conflict semantics
-  (a feature's bits beat defaults; two *features* disagreeing on a bit
-  is a conflict).
+* the assembler materializes the defaults per bit, below any feature
+  (the Assembly section below): feature-set > feature-clear > default,
+  a conflict is two *features* disagreeing on a physical bit, and a
+  feature's explicit clear of a default bit is the issue #24 rule --
+  never a conflict.
 
 The per-die ``baseline_crc.bit`` (Vivado's empty-design stream, which
 :mod:`generic.python.designdata` reads) is the empirical source of the
-``required_features.fasm`` equivalent for US+ -- also a later stage.
+``required_features.fasm`` equivalent for US+ -- exported by
+:source:`generic/python/export_required_features.py` (Assembly below).
 
 Vector sugar
 ============
@@ -275,6 +277,17 @@ Vector sugar
 per-bit features.  The US+ segbits database is *already* per-bit (one
 line per ``INIT[i]``), so FASM vectors map 1:1 onto database lines with
 no loss; the disassembly emits the per-bit form.
+
+Two corners where the assembler deliberately diverges from the
+library, both loud.  ``X[0]=1`` (and a bare ``X[0]``) folds to the
+value-less feature ``X`` in chipsalliance/fasm (``canonical_features``'
+``start == 0`` branch); the raw dialect instead resolves ``X[0]=1`` as
+the database key ``X[0]`` and fails as an unknown feature when no such
+name exists -- database names are keys, period, and the assembler
+honors that.  And the assembler normalizes a reversed range
+(``[32:63]`` via min/max) where the library would reject it (its
+``end >= start`` assert) -- a permissive superset that never bites on
+real data (database names are MSB-first).
 
 Unknown-bit annotations
 =======================
@@ -298,6 +311,87 @@ Comments
 
 ``#`` runs to end of line; comment-only lines enable nothing.  A
 comment never appears inside an annotation value.
+
+Assembly
+========
+
+:source:`generic/python/fasm2frames.py` (library
+:source:`generic/python/fasmasm.py`) is the inverse direction: FASM
+text -> per-feature bit assignments -> frames.  The semantics the
+assembler implements, in resolution order:
+
+* **resolution**: the tile instance keys the die's ``tilegrid.json``,
+  the DB key is ``<tile type>.<tail>`` searched in the type's region
+  files.  Unknown tiles and features are collected and reported
+  together, then the run fails (prjxray's missing_features pattern).
+* **the ``[i]=0`` caveat**: a line is resolved by reconstruction --
+  the as-written text first.  A parsed address+value that came from a
+  DB name (``COMMON_N_DESTS[0]=0``) therefore resolves as that
+  feature KEY, never as FASM value semantics.  An explicit 0 that
+  matches no DB name is the FASM no-op ("an explicit 0 has no effect
+  on the bitstream output") -- counted in the report, never silent.
+* **vector sugar**: ``[a:b]=value`` expands per bit -- value bit k
+  belongs to address ``lo+k``, the chipsalliance/fasm
+  ``canonical_features`` rule; a value-less range enables only its
+  lowest address (the library's value-1 rule); a value wider than
+  its address is an error.  The US+ segbits database is already
+  per-bit, so the expansion maps 1:1 onto DB lines with no loss.
+* **defaults materialization**: every region's ``defaults_<type>.db``
+  bits are set unless a feature assigns that bit -- feature-set >
+  feature-clear > default (the spec 7-Q9 three-way ordering), so a
+  feature's explicit clear of a default bit is the issue
+  `f4pga/prjuray#24`_ rule, not a conflict.  Shared regions (two tile
+  types slicing one frame column) use the every-owner rule of the
+  ``--skip-defaults`` accounting: a default bit materializes only when
+  EVERY owning region's type lists it.
+* **conflicts**: two *features* disagreeing on one physical bit (one
+  sets, one clears) is a hard error, batch-reported like the unknowns
+  (the ``FasmInconsistentBits`` analogue, defaults-aware).
+* **mux rejection**: ``--muxgroups DIR`` runs
+  :func:`generic.python.muxgroups.check_fasm` over the resolved lines
+  before writing; violations abort the assembly (exit 1, check.py's
+  exit-1 semantics) -- the Stage 3B semantic validator gate.
+* **site keys**: a site key the inventory does not know is a WARNING,
+  never a failure (segbits prove only exercised keys; ``--sitetypes``
+  extends the inventory with the ``dump_sitetypes.tcl`` dump).
+* **required_features**: ``--required FILE`` (or the per-die
+  ``required_features.fasm`` auto-discovered in the die directory)
+  injects always-on feature lines; the raw-bits sidecar
+  ``required_bits_<die>.txt`` (one ``0x<far> <word> <bit>`` line per
+  baseline bit no feature explains -- the export's honest residue) is
+  applied as an extra defaults-like layer below features.  A sidecar
+  location outside every tile region (a tileless-row baseline bit,
+  which only the sidecar can carry, or a stale sidecar) is written
+  as-is and flagged by the run's report with counts and examples --
+  the per-region census cannot see it.
+* **output**: ``.frm`` text in prjxray's convention
+  (``0x<addr> <w0>,...,<w92>`` at the architecture's word count) and
+  an optional ``.npz`` in the bits.npz design-directory shape
+  (far/word/bit, readable back through ``check.py --designs``).  The
+  default zero-fills every frame of the frame order -- the tilegrid
+  coverage in published-DB mode, the device frame list in build-tree
+  mode; ``--sparse`` keeps only frames with set bits.
+* **gate accounting**: ``--baseline`` the G5-3 residual accounting
+  (ECC-masked baseline coverage); ``--census`` the G5-4 per-region
+  exact set equality -- the report carries the machine-readable
+  per-region table (the gate's evidence) plus two visibility
+  counters: sidecar bits outside every region (above) and shared bits
+  default for some owners only -- the every-owner loss class that
+  disassembly's any-owner rule would document without a feature line
+  (zero on every published die at 5B review; a DB-refresh watch item
+  for G5-2).
+* **filters**: ``--tile-type`` / ``--roi-x1..y2`` drop lines like
+  bit2fasm's reading filters (dropped lines are counted in the
+  report; defaults still materialize die-wide).  ROI frame-set
+  restriction is the deferred 5C piece.
+* ``--standard`` accepts the escaped view: every line is unescaped
+  (``fasmnames.unescape_name``) before parsing.
+
+Round-trip identity (frames -> FASM -> frames, bit-exact) is the
+acceptance property; its unit-level proof is
+:source:`tests/test_fasm2frames.py` (the documented-lossy case is the
+unknown-bit annotation: an undocumented design bit carries provenance
+in the FASM text and is the only thing re-assembly cannot reproduce).
 
 Reserved vocabulary: empty tile types
 =====================================
@@ -329,6 +423,20 @@ Tooling
   full one -- every frame in device order, as Vivado writes it; a
   stream that skips or reorders frames inside a tile's frame column
   is rejected rather than mis-decoded).
+* :source:`generic/python/fasm2frames.py` +
+  :source:`generic/python/fasmasm.py` -- FASM text -> frames (the
+  Assembly section above): the ``[i]=0`` key resolution, range
+  expansion, defaults materialization with the every-owner rule,
+  defaults-aware conflict rejection, the mux-group gate, the
+  required_features + raw-bits sidecar injection, ``.frm``/``.npz``
+  output, ``--sparse``, the reading filters and the ``--baseline`` /
+  ``--census`` gate accounting (G5-3/G5-4).  Same two input modes;
+  the frame order is the die baseline's (build-tree) or synthesized
+  from the tilegrid's region bases (published-DB).
+* :source:`generic/python/export_required_features.py` -- the
+  per-die ``required_features.fasm`` + ``required_bits_<die>.txt``
+  raw-bits sidecar from the die baseline (build-tree mode; staged by
+  ``export_db.sh`` when present).
 * :source:`generic/python/fasmnames.py` -- the library: line parser /
   emitter / canonical form, the escape map, tilegrid + site-key + DB-key
   resolution, and the import-guarded chipsalliance/fasm cross-check.

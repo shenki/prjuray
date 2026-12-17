@@ -27,6 +27,7 @@ the bitstream.
 | Mux groups | `python/export_muxgroups.py` (the segbits SP-feature correlations; optional site-pip topology and design corpus) | `build/db/<arch>/sitetypes/muxgroup_<tiletype>.json`, `build/logs/muxgroups_<arch>.md` |
 | Checking / decoding | `python/check.py` | undocumented bit report, FASM, mux-group violations (`--muxgroups`) |
 | FASM disassembly | `python/bit2fasm.py` (naming layer `python/fasmnames.py`) | canonical `.fasm` text, decode report, unknown-bit annotations |
+| FASM assembly | `python/fasm2frames.py` (library `python/fasmasm.py`), `python/export_required_features.py` | frames (`.frm` text / bits.npz-shape `.npz`), per-die `required_features.fasm` + raw-bits sidecar |
 | Tile grid A/B test | `tg_eval.sh <variant> <die> <tilegrid.json>` (single die DBs, `check.py`, `python/check_cmp.py`) | `build/tilegrid_exp/dbeval/{inst,<variant>}_<die>/` |
 | Bit encoding analysis | `python/explain_bit.py`, `python/bit_xtab.py` (features x bit values table) | stdout |
 | Timing data | `tcl/dump_timing.tcl`, run by `python/timing.py` | `build/timing/<Vivado version>/<arch>/<die>/` |
@@ -971,10 +972,85 @@ segbits names + optional `dump_sitetypes` dump, DB-key existence via
 Empty tile types (`segbits_dsp.db`, `segbits_cmac.db`: 0 bytes) are
 reserved vocabulary pending documentation -- a database gap, not a
 naming blocker; the tools degrade gracefully (the format chapter lists
-them).  Assembly (`fasm2frames`, `required_features` export, the
-`.bit` writer) is the next stage; the round-trip test suite
-(frames -> FASM -> frames) extends `tests/test_bit2fasm.py`'s
-disassembly-identity half when it lands.
+them).
+
+**Assembly.**  `fasm2frames` is the inverse direction: FASM text ->
+per-feature bit assignments -> frames (library `python/fasmasm.py`,
+CLI `python/fasm2frames.py`):
+
+```
+python3 generic/python/fasm2frames.py (--die <die> |
+    --db database/prjuray-db-ultrascaleplus --die xcku3p
+    --arch UltraScalePlus) design.fasm [--frm out.frm]
+    [--npz out.npz] [--sparse] [--report FILE] [--baseline FILE]
+    [--census] [--muxgroups DIR]
+    [--sitetypes build/meta/sitetypes/<die>.txt] [--standard]
+    [--tile-type REGEX] [--roi-x1 .. --roi-y2 N]
+    [--required FILE] [--no-required] [--raw-bits FILE]
+```
+
+Every line resolves against the tilegrid + the database (unknown
+tiles and features are collected and reported together, then the run
+fails); `--muxgroups DIR` runs the Stage 3B semantic validator over
+the resolved lines BEFORE writing -- violations abort the assembly
+(exit 1).  The US+ defaults materialize out of band
+(`defaults_<type>.db`): every region's defaults are set unless a
+feature assigns that bit (feature-set > feature-clear > default; a
+conflict is two features disagreeing on a physical bit -- the issue
+#24 rule, spec 7-Q9), and shared regions use the every-owner rule (a
+default bit materializes only when every owning region's type lists
+it -- bit2fasm `--skip-defaults`' accounting).  The `.frm` output is
+prjxray's convention (`0x<addr> <w0>,...,<w92>`); the `.npz` is the
+bits.npz design-directory shape (far/word/bit), readable back through
+`check.py --designs`.  `--tile-type`/`--roi` are line filters like
+bit2fasm's reading filters (dropped lines are counted in the report;
+ROI frame-set assembly is 5C).  `--standard` accepts the escaped
+view (unescaped before resolution); the database's `[i]=0` zero-bit
+names resolve as feature keys, and an explicit 0 that is no DB name
+is the counted FASM no-op.  A site key the inventory does not know is
+a warning, never a failure (spec 7-Q5; `--sitetypes` extends the
+inventory with the `dump_sitetypes.tcl` dump).
+
+**required_features.**  The US+ analogue of 7-series' per-part
+required-features file, exported from the per-die baseline:
+
+```
+python3 generic/python/export_required_features.py --die <die>
+```
+
+The baseline bits features explain become `required_features.fasm`
+(one line per tile instance -- the features a writer must not clear);
+the bits no feature explains go to the documented raw-bits sidecar
+`required_bits_<die>.txt` (one `0x<far> <word> <bit>` line each --
+the honest answer to "the baseline has bits the vocabulary doesn't
+name").  Both are staged by `export_db.sh` when present and
+auto-discovered by `fasm2frames` (`--required` / `--raw-bits`
+override; `--no-required` disables).
+
+Pilot gates (Vivado machine, spec 6.2): **G5-1** fresh-bitstream
+disassembly; **G5-2** corpus round-trip frames -> FASM -> frames
+bit-exact (the unit-level half lands in `tests/test_fasm2frames.py`,
+including the documented-lossy unknown-bit case); **G5-3**
+baseline/required_features (`fasm2frames --baseline
+<baseline_crc.bit>` with zero design features: residual 0);
+**G5-4** defaults materialization census (`--census`: exact
+per-region set equality, totals 0/0, the report carrying the
+machine-readable per-region evidence table); **G5-5** mux rejection;
+**G5-6** publish staging.  Two visibility counters ride along with
+every run: sidecar bits outside every tile region (written as-is --
+tileless-row baseline bits can only come from the sidecar -- flagged
+with counts and examples), and the **G5-2 watch item**: shared bits
+default for some owners only are blocked by the every-owner rule
+while disassembly documents them (any-owner) without a feature line --
+zero on all 13 published dies at 5B review (a cross-type shared-bit
+defaults scan; 2.55M shared bits on xcku3p), so re-run `--census`
+after any database refresh and investigate a nonzero count.  The
+`.bit` container writer (the droppable
+5B2 stretch) is not implemented: no per-part IDCODE source exists in
+the repository (the databases carry the register sequence, not part
+data), its validation (G5-7) is a pilot-day gate, and the frames
+interface (`.frm`/`.npz`) is what the round-trip story consumes --
+it lands with a consumer.
 
 ## Configuration registers and bitstream options
 

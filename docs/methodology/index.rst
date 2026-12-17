@@ -73,6 +73,11 @@ steps (from :source:`generic/README.md`):
    * - FASM naming / disassembly
      - ``python/bit2fasm.py`` (naming layer ``python/fasmnames.py``)
      - canonical ``.fasm`` text, decode report
+   * - FASM assembly
+     - ``python/fasm2frames.py`` (library ``python/fasmasm.py``),
+       ``python/export_required_features.py``
+     - frames (``.frm`` / bits.npz-shape ``.npz``), per-die
+       ``required_features.fasm`` + raw-bits sidecar
 
 See :doc:`/methodology/tile_grid` and :doc:`/methodology/bit_database` for
 detail.
