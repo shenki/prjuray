@@ -9,6 +9,8 @@
       wire_intents.json (site-type / mux-group export, when it has
       been run)
   database/generic/<arch>/<die>/tilegrid.json
+  database/generic/<arch>/<die>/<part>/package_pins.csv (package-pin
+      export, when it has been run)
   database/generic/devices.json   device/part -> {arch, die}
 """
 import argparse
@@ -40,6 +42,18 @@ def main():
             devices[dev] = dict(arch=die.arch, die=die.name)
         for part in die.parts:
             devices[part] = dict(arch=die.arch, die=die.name)
+        # Package pins (export_packagepins.py): per part/package
+        # <part>/package_pins.csv -- the prjxray-db per-device-
+        # directory layout nested under the die directories (the old
+        # prjuray-db US+ precedent).  Absent when the export was not
+        # run for this architecture.
+        pinsrc = os.path.join(src, die.arch, 'packagepins')
+        for part in die.parts:
+            p = os.path.join(pinsrc, part + '.csv')
+            if os.path.exists(p):
+                pd = os.path.join(dst, part)
+                os.makedirs(pd, exist_ok=True)
+                shutil.copy(p, os.path.join(pd, 'package_pins.csv'))
     for arch in ('Series7', 'UltraScale', 'UltraScalePlus'):
         d = os.path.join(src, arch)
         if not os.path.isdir(d):

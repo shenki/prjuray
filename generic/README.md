@@ -23,6 +23,7 @@ the bitstream.
 | Bit database | `python/mkdb.py` | `build/db/<arch>/segbits_<tiletype>.db`, `defaults_<tiletype>.db` |
 | Tile connectivity | `tcl/dump_connectivity.tcl`, run by `dump_connectivity.sh`, `python/export_connectivity.py` | `build/meta/connectivity/<die>.txt`, `build/db/<arch>/connectivity/` |
 | Site types / BELs | `tcl/dump_sitetypes.tcl`, run by `dump_sitetypes.sh`, `python/export_sitetypes.py` | `build/meta/sitetypes/<die>.txt`, `build/db/<arch>/sitetypes/` |
+| Package pins | `tcl/dump_packagepins.tcl`, run by `dump_packagepins.sh`, `python/export_packagepins.py` | `build/meta/packagepins/<part>.txt`, `build/db/<arch>/packagepins/<part>.csv` |
 | Mux groups | `python/export_muxgroups.py` (the segbits SP-feature correlations; optional site-pip topology and design corpus) | `build/db/<arch>/sitetypes/muxgroup_<tiletype>.json`, `build/logs/muxgroups_<arch>.md` |
 | Checking / decoding | `python/check.py` | undocumented bit report, FASM, mux-group violations (`--muxgroups`) |
 | Tile grid A/B test | `tg_eval.sh <variant> <die> <tilegrid.json>` (single die DBs, `check.py`, `python/check_cmp.py`) | `build/tilegrid_exp/dbeval/{inst,<variant>}_<die>/` |
@@ -589,6 +590,204 @@ flagged, not fixed (spec 2.4): US+ SDF generation -- the
 the legacy `fuzzers/007-timing` -- is unaddressed for the new flow
 anywhere; a Stage 5+ concern.
 
+## Package pins
+
+The package-pin map per part: for every package pin, the site and
+tile it maps to and the IO bank / pin function, exported as
+`package_pins.csv` in the prjxray-db schema (exactly the five
+columns `pin,bank,site,tile,pin_function` with the literal header
+line -- the format documented by
+`prjxray/docs/dev_database/part_specific/package_pins.rst`, read by
+both nextpnr trees and the f4pga VPR flow).  Published per part
+directory (`<die>/<part>/package_pins.csv`: the prjxray-db
+per-device-directory convention nested under the prjuray-db die
+directories, the old prjuray-db US+ precedent), so the device
+granularity is kept where several devices share a die (xcku3p +
+xcku5p).
+
+**One Vivado run per (device, package), not per part variant**: the
+speed / temperature grade does not change the file -- prjxray-db
+publishes byte-identical `package_pins.csv` across the grades of a
+package (md5-verified over the openXC7 checkout) -- so the canonical
+part of a group (the first in `build/meta/parts.txt` order) is
+dumped and its CSV is written for every part of the group
+(openXC7's package scanner dedups by package name, so the
+per-grade duplicates are expected and harmless).  The package list
+is never hardcoded: `--dies` expands through `python/dies.py`
+(`DieInfo.parts` over parts.txt).
+
+`tcl/dump_packagepins.tcl` dumps every package pin -- the object
+model path of `fuzzers/005-pins/generate.tcl` (`get_sites -of_objects
+$pin` / `get_tiles` / `BANK` / `PIN_FUNC`, the two properties batched
+over the whole pin collection with the dump_sitetypes.tcl helper
+pattern, not per-pin as 005-pins does) -- as one TSV per part,
+`build/meta/packagepins/<part>.txt` (the record contract is in the
+TCL header; `python/packagepins.py` parses it).  The CSV rows are
+natural-sorted by pin name (letter group, then numeric column --
+"A2" before "AA21": the digit-boundary trap): the deterministic order
+of the upstream files the spec sampled (6 of 7 + both prjuray-db
+files; a scan across the prjxray-db + prjuray-db checkouts: 200 of
+316 files natural-sorted -- 198 of 314 in openXC7 alone -- the other
+116 in some other order, 47 pure lexicographic and 69 Vivado
+collection order; none of those is inherited):
+
+```
+part      <part> <device> <package> <speed>        (identity echo)
+pkgpin    <pin> <site|-> <tile|-> <bank> <pin_function>
+pkgcensus <part> <total> <mapped> <unmapped>
+```
+
+Pins the object model does not map to a site are **recorded, not
+dropped**: they carry `-` site / tile in the raw TSV and surface in
+the export report's unmapped-pin table (grouped by pin function, so
+"16 GTY lanes dropped" reads as one line) -- the CSV itself excludes
+them, which is exactly what `fuzzers/005-pins/generate.tcl` does
+silently (the old prjuray-db US+ files have no fabric-GT rows because
+of that skip).  Empty `BANK` results (the old DB's SYSMONE4 VP/VN
+rows carried an empty bank field) normalize to `-`, the flow's
+missing-value marker.
+
+**Consumer contract** -- the CSV keeps only rows that satisfy the
+readers' hard requirements, so no consumer hits its failure mode:
+
+| consumer | columns read | hard requirement |
+| --- | --- | --- |
+| gatecat nextpnr | pin, site | site in the tilegrid's sites -- an **unguarded** `sites_by_name[site]` lookup (KeyError otherwise); the header is skipped by the literal `site` field |
+| openXC7 himbaechel | pin, site | the same unguarded lookup; package dirs discovered by name prefix, first-seen wins per package |
+| arch-defs pinmap | pin, site, tile | unique pin names (assert); the site must be in the tile named by the `tile` column (KeyError otherwise); `PSS*` tiles are filtered by the consumer itself |
+| prjxray fasm2frames | bank, tile | bank used only as a dict key (the old DB's empty string was tolerated; `-` is ours) |
+
+Hence: unmapped pins (site `-`) are excluded from the CSV,
+duplicated pins are excluded (reported -- arch-defs' uniqueness
+assert), and the (site, tile) pairs are validated against the flow's
+own dumps when they exist.
+
+Before the pilot dump, confirm the per-pin direction with Vivado
+(Stage 2's `get_nodes`-probe pattern -- `get_sites -of_objects
+[get_package_pins]` is proven in `dump_bonded.tcl`, but the
+per-pin direction was not run on a US+ part), and find out what the
+GTY-lane pins and the SYSMONE4 VP/VN pins return (the one true
+unknown of this stage, spec Q3):
+
+```
+cat > /tmp/probe_pp.tcl <<'EOF'
+create_project -in_memory -part xcku3p-sfvc784-1-e
+link_design -part xcku3p-sfvc784-1-e
+set pins [get_package_pins]
+puts "total [llength $pins]"
+foreach p $pins {
+    set s [get_sites -quiet -of_objects $p]
+    if {$s eq ""} {
+        puts "UNMAPPED $p [get_property PIN_FUNC $p] [get_property BANK $p]"
+    }
+}
+EOF
+vivado -mode batch -nojournal -log /tmp/probe_pp.log \
+    -source /tmp/probe_pp.tcl
+```
+
+On a Vivado machine, one part at a time under the memory cap (pin
+dumps are the cheapest in the flow: one device load + ~10^3 object
+queries, no pip walk -- 4 GiB under `vrun.sh`):
+
+```
+generic/dump_packagepins.sh [--arch ARCH] [--raw-dir DIR] [--no-export]
+    [--parts p1,p2,...] [--dies d1,d2,...] <part-or-die>...
+```
+
+Positional args are dies (the flow's unit): each expands to the
+canonical part of every (device, package) group via `python/dies.py`
++ `python/packagepins.py` over parts.txt; `--parts` / `--dies` list
+parts / dies explicitly.  The driver runs the TCL under
+`vrun.sh pkgpins-<part> 4G`, promotes `.tmp` only on exit-0 +
+non-empty output (a crashed dump keeps its `.tmp` for post-mortem),
+and exports with `python/export_packagepins.py` (unless
+`--no-export`; exit codes propagate).  The exporter is Vivado-free
+and rerunnable; it writes `build/db/<arch>/packagepins/<part>.csv`
+for every part of every dumped group, caches per part in `.digests`
+and writes the consistency report
+`build/logs/packagepins_<arch>.md`: per-group census (total / mapped
+/ unmapped), the unmapped-pin table, bank and site-prefix histograms
+(the G4-3 datasheet-cross-check evidence), the (site, tile) join
+against the tiles TSV / Stage 2 site records (G4-2), the Stage 2
+pkgpin-hook containment check, the multi-part group agreement
+(field-level diffs when several parts of a group were dumped -- the
+canonical is kept) and the validation problems.  Options:
+`--tiles-tsv-dir`, `--no-cache`.
+
+The Stage 2 `dump_connectivity.sh --package-pins` hook stays as it
+is: its sampled `pkgpin <site> <pin>` records are the containment
+cross-check (every hook record must appear in the export with the
+same site -- a miss is an extraction bug the report counts); the
+*authoritative* package-pin dump is `dump_packagepins.tcl`.
+
+Pilot gates (Vivado 2025.2 machine, before publishing):
+
+* **G4-1 single-part bring-up (xcku3p)**: the pre-pilot probe above
+  first -- confirm `get_sites -of_objects $pin` resolves for a sample
+  of pins and determine what the GTY-lane pins and the SYSMONE4
+  VP/VN pins return (old DB: GT pins unmapped-and-dropped, SYSMONE4
+  mapped with empty bank).  Then the full dump: total == mapped +
+  unmapped, the unmapped list classifiable (expected: the GT lanes
+  if the probe says so), bank histogram vs DS890 Table 8 (SFVB784:
+  96 HD + 208 HP user I/O + 16 GTY lanes).  Record the wall time
+  (the flow quotes measured times per dump).
+* **G4-2 (site, tile) join + group agreement**: the exporter's join
+  against the xcku3p tiles TSV must be empty; dump **both** xcku3p
+  and xcku5p for one shared package (FFVA676) and diff -- does the
+  fabric-resource difference move the pin->site map (the die grouping
+  hashes site types only)?  Also diff two speed grades of one package
+  if parts.txt offers them (expectation: identical).
+* **G4-3 census vs datasheet**: per-package bank / prefix histograms
+  for all KU3P/KU5P packages (FFVA676/FFVB676/SFVB784/FFVD900)
+  against the DS890 Table 8 maxima (bonded counts may be below max);
+  the `llength [get_package_pins]` total in the report is the
+  Vivado-side ground truth.
+* **G4-4 consumer smoke (pilot-day)**: the re-implemented consumer
+  read loops (unit-tested in `tests/test_packagepins.py`) over the
+  exported tree, and on the pilot the site names resolving against a
+  *real* `tilegrid_nextpnr.json` from the Stage 2 adapter -- the file
+  gatecat-style consumers build `sites_by_name` from.
+* **G4-5 Series7 + US+ cross-check**:
+  `python/xcheck_prjxray.py --package-pins [DIR]` compares the
+  exported CSVs against a prjxray-db checkout per pin
+  (`pin -> (bank, site, tile, pin_function)`, ok / missing / extra /
+  field-diff per shared part directory).  The second comparison is
+  US+-specific: part `xczu3eg-sfvc784-1-e` (die xazu2eg) against the
+  old prjuray-db `zynqusp` file -- the ~254 non-PS rows expected to
+  match modulo Vivado-version drift; the old DB's empty-bank
+  SYSMONE4 rows (ours: `-`) and any GT-row absence are classified
+  expected diffs by the tool, not counted as deltas.
+* **G4-6 publish staging**: `export_db.sh UltraScalePlus <dir>
+  <commit>` stages `<die>/<part>/package_pins.csv` for the dumped
+  dies, renders the README table row (with the unmapped-pins note)
+  and leaves the CC0 `COPYING` unchanged.
+
+Known gaps, by design:
+
+* The CSV is the package-pin -> site/tile join only -- the BEL / pin
+  chain the bitstream writers ultimately need is *not* in this file
+  (it lives in `site_type_*.json` / tile data); the pad-BEL
+  derivation is consumer-side (7-series `IOB33*/IOB18*` site types
+  use `<site type>.PAD`, otherwise bare `PAD`), so a US+ chipdb
+  generator should check the Stage 3A `bels` field of every exported
+  site's type for a `PAD` BEL.
+* Whether the US+ fabric-GT pins export at all is the G4-1 probe
+  outcome -- a first for this ecosystem's DBs either way (prjxray-db
+  has GT rows for 7-series via IPAD/OPAD sites, the old US+ DB has
+  none).  If they are unmapped, the CSV loses them (upstream-
+  consistent): the export report and the published README row flag
+  it loudly, and a bitstream writer targeting a GT reference clock
+  would need them (Stage 5 concern).
+* PS pins on Zynq US+ dies are included (the old DB's precedent --
+  257 of its 511 sfvc784 rows are `PSS_ALTO_X0Y0`; arch-defs filters
+  `PSS*` itself); gatecat/openXC7 have no PS handling and no US+
+  path today, so nothing breaks.
+* The root README's "Not done yet" bullet on package pins flips when
+  a database is actually **published**, not when this code merges
+  (the bullet names the databases; same discipline as the Stage 2/3
+  sections).
+
 ## Mux groups
 
 A *mux group* is the mutual-exclusion constraint over the configuration
@@ -767,3 +966,12 @@ default `<db>/sitetypes`, both the flat prjxray-db and the old
 prjuray-db `site_types/` layout) per shared site type: `site_pins`
 name + direction sets and `site_pips` key / from-to diffs -- the G3-3
 validation gate (our additive `bels` field is ignored).
+`--package-pins [DIR]` adds a "Package pins" section comparing the
+package-pin export (see above, `DIR` default `<db>/packagepins`)
+against the prjxray-db / prjuray-db checkouts per shared part
+directory: `pin -> (bank, site, tile, pin_function)` tuples, ok /
+missing / extra / field-diff -- the G4-5 validation gate.  The old
+prjuray-db quirks are classified, not counted as diffs: its SYSMONE4
+rows carry an empty bank (ours: `-`), and it silently dropped the
+fabric-GT rows whose `get_sites` was empty -- pins only in ours with
+a transceiver-class site / tile are those drops.

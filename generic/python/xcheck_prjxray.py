@@ -19,6 +19,7 @@ Usage:
   xcheck_prjxray.py --prjxray-db <path> --out <report.md>
       [--db build/db/Series7] [--build build] [--tilegrid-only]
       [--connectivity [DIR]] [--site-types [DIR]]
+      [--package-pins [DIR]]
 """
 import argparse
 import collections
@@ -26,6 +27,8 @@ import glob
 import json
 import os
 import sys
+
+import packagepins as pp
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 URAY_DIR = os.path.dirname(os.path.dirname(HERE))
@@ -867,6 +870,165 @@ def report_site_types(st_dir, pxdb, devices):
     return out
 
 
+# ---------------------------------------------------------------------------
+# Package pins (--package-pins): our package-pin export (generic/python/
+# export_packagepins.py) against a prjxray-db / prjuray-db checkout --
+# pilot gate G4-5.  Both DBs use the per-device-directory layout
+# (<fam>/<part>/package_pins.csv; the old prjuray-db names the devices
+# by part, e.g. zynqusp/xczu3eg-sfvc784-1-e), matched against our
+# <part>.csv by full part name.
+
+
+PP_FIELDS = ('bank', 'site', 'tile', 'pin_function')
+
+
+def load_ours_packagepins(pp_dir):
+    """{part: {pin: (bank, site, tile, pin_function)}} of our
+    package-pin export."""
+    out = {}
+    for path in sorted(glob.glob(os.path.join(pp_dir, '*.csv'))):
+        part = os.path.basename(path)[:-len('.csv')]
+        out[part] = pp.read_csv(path)
+    return out
+
+
+def compare_package_pins(ours, px):
+    """Per-pin (bank, site, tile, pin_function) comparison of two
+    package_pins.csv row sets -> ok / missing / extra / field-diff
+    classification, with the old prjuray-db quirks named rather than
+    counted as diffs:
+
+    * an empty upstream bank vs our "-" (the SYSMONE4 normalization of
+      our TCL) is an expected diff, counted separately;
+    * pins only in ours whose SITE / TILE is transceiver-class are
+      the old DB's silently dropped GT rows (fuzzers/005-pins/
+      generate.tcl skips every pin whose get_sites is empty --
+      whether ours has them is the G4-1 probe outcome; the function
+      name alone would misclassify the Zynq PS-MGT pins);
+    * pins only in prjxray-db are real missing rows (a bonding or
+      extraction difference)."""
+    r = {'ok': 0, 'bank_norm': 0, 'missing': [], 'extra': [],
+         'gt_dropped': [], 'field_diff': []}
+    for pin in sorted(set(ours) | set(px)):
+        o = ours.get(pin)
+        p = px.get(pin)
+        if o is None:
+            r['missing'].append((pin, p))
+            continue
+        if p is None:
+            if pp.looks_gt(o[1] + o[2]):
+                r['gt_dropped'].append((pin, o))
+            else:
+                r['extra'].append((pin, o))
+            continue
+        diffs = []
+        norm = False
+        for i, name in enumerate(PP_FIELDS):
+            if o[i] != p[i]:
+                if name == 'bank' and o[i] == '-' and p[i] == '':
+                    norm = True
+                else:
+                    diffs.append(f'{name} {p[i]!r} (px) vs '
+                                 f'{o[i]!r} (ours)')
+        if diffs:
+            r['field_diff'].append((pin, diffs))
+        else:
+            r['ok'] += 1
+            if norm:
+                r['bank_norm'] += 1
+    return r
+
+
+def report_package_pins(pp_dir, pxdb):
+    """The --package-pins section: our <part>.csv exports against the
+    prjxray-db / prjuray-db checkout, per family, per shared part."""
+    out = ['## Package pins\n']
+    w = out.append
+    w('Our `<part>.csv` exports against the prjxray-db / prjuray-db '
+      'checkouts: per-pin `pin -> (bank, site, tile, pin_function)` '
+      'tuples, ok / missing / extra / field-diff per part.  The old '
+      'prjuray-db quirks are classified, not counted as diffs: its '
+      'SYSMONE4 rows carry an empty bank (ours: `-`), and it silently '
+      'dropped the fabric-GT rows whose `get_sites` was empty '
+      '(fuzzers/005-pins/generate.tcl) -- pins only in ours with a '
+      'transceiver-class site / tile are those drops.\n')
+    ours = load_ours_packagepins(pp_dir)
+    if not ours:
+        w(f'No *.csv in `{pp_dir}` (run generic/dump_packagepins.sh + '
+          'export_packagepins.py first).\n')
+        return out
+    matched = set()
+    for fam in ARCH_FAMILIES[ARCH]:
+        pxparts = {}
+        for path in sorted(glob.glob(os.path.join(
+                pxdb, fam, '*', 'package_pins.csv'))):
+            pxparts[os.path.basename(os.path.dirname(path))] = path
+        if not pxparts:
+            continue
+        shared = sorted(set(ours) & set(pxparts))
+        w(f'### {fam}\n')
+        if not shared:
+            w('No part directory of this family matches an export of '
+              'ours.\n')
+            continue
+        w('| part | pins ok | only in prjxray-db | GT drops '
+          '(ours only) | other extras | field diffs |')
+        w('| --- | --- | --- | --- | --- | --- |')
+        results = {}
+        norm_total = 0
+        for part in shared:
+            matched.add(part)
+            px = pp.read_csv(pxparts[part])
+            r = compare_package_pins(ours[part], px)
+            results[part] = r
+            norm_total += r['bank_norm']
+            w(f'| {part} | {r["ok"]} | {len(r["missing"])} | '
+              f'{len(r["gt_dropped"])} | {len(r["extra"])} | '
+              f'{len(r["field_diff"])} |')
+        w('')
+        if norm_total:
+            w(f'Empty-bank normalizations: {norm_total} (the old '
+              'DB\'s SYSMONE4 rows carry an empty bank field, ours '
+              'the `-` marker -- expected, not a diff).\n')
+        bad = [p for p in shared
+               if results[p]['missing'] or results[p]['extra']
+               or results[p]['gt_dropped'] or results[p]['field_diff']]
+        if not bad:
+            w('All shared parts match pin-for-pin (G4-5 target: 0 '
+              'unexplained deltas; Vivado-version drift and the '
+              'classified old-DB quirks are the expected diffs).\n')
+        for part in bad:
+            r = results[part]
+            diffs = []
+            if r['missing']:
+                diffs.append('pins only in prjxray-db: '
+                             + ', '.join(f'`{p}`'
+                                         for p, _ in r['missing'][:6]))
+            if r['gt_dropped']:
+                diffs.append('GT-class pins only in ours (the old DB '
+                             'dropped them): '
+                             + ', '.join(f'`{p}` ({o[1]})'
+                                         for p, o in r['gt_dropped'][:6]))
+            if r['extra']:
+                diffs.append('pins only in ours: '
+                             + ', '.join(f'`{p}`'
+                                         for p, _ in r['extra'][:6]))
+            for pin, dd in r['field_diff'][:6]:
+                diffs.append(f'`{pin}`: ' + '; '.join(dd))
+            if len(r['field_diff']) > 6:
+                diffs.append(f'... {len(r["field_diff"]) - 6} more '
+                             'field-diff pins')
+            w(f'* `{part}`: ' + '; '.join(diffs))
+        w('')
+    unmatched = sorted(set(ours) - matched)
+    if unmatched:
+        w('Our exports without a counterpart part directory in the '
+          'checkout: ' + ', '.join(unmatched[:24])
+          + (f' (+{len(unmatched) - 24} more)'
+             if len(unmatched) > 24 else '') + '\n')
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('--prjxray-db', required=True)
@@ -890,6 +1052,11 @@ def main():
                     help='add a site-type comparison section '
                          '(DIR: our site-type export, default '
                          '<db>/sitetypes; pilot gate G3-3)')
+    ap.add_argument('--package-pins', nargs='?', const='', default=None,
+                    metavar='DIR',
+                    help='add a package-pin comparison section '
+                         '(DIR: our package-pin export, default '
+                         '<db>/packagepins; pilot gate G4-5)')
     args = ap.parse_args()
     os.environ['URAY_BUILD'] = args.build
     sys.path.insert(0, HERE)
@@ -1030,12 +1197,23 @@ def main():
         else:
             print(f'no site-type export {st_dir}', file=sys.stderr)
 
+    # Package pins (--package-pins): our export vs prjxray-db (G4-5).
+    pp_lines = []
+    if args.package_pins is not None:
+        pp_dir = args.package_pins or os.path.join(dbdir,
+                                                   'packagepins')
+        if os.path.isdir(pp_dir):
+            pp_lines = report_package_pins(pp_dir, args.prjxray_db)
+        else:
+            print(f'no package-pin export {pp_dir}', file=sys.stderr)
+
     if args.tilegrid_only:
         w('## Tile grid details\n')
         for sec in tg_sections:
             out.extend(sec)
         out.extend(conn_lines)
         out.extend(st_lines)
+        out.extend(pp_lines)
         os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
         with open(args.out, 'w') as f:
             f.write('\n'.join(out) + '\n')
@@ -1127,6 +1305,7 @@ def main():
         out.extend(sec)
     out.extend(conn_lines)
     out.extend(st_lines)
+    out.extend(pp_lines)
     w('## Bit details\n')
     for sec in bit_sections:
         out.extend(sec)

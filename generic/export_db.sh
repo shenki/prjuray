@@ -6,11 +6,13 @@
 #   generic/export_db.sh <arch> <outdir> <source commit>
 #   generic/export_db.sh UltraScalePlus build/publish/prjuray-db-ultrascaleplus 1b36ac3
 #
-# Copies segbits_*.db, defaults_*.db, registers.{db,txt} and per die
-# tilegrid.json + colmap.json, and writes README.md (provenance, dies and
-# devices, per die check numbers from build/logs/check_<die>.log) and COPYING
-# (CC0, as prjuray-db).  Existing database files in <outdir> are replaced;
-# its .git is left alone.
+# Copies segbits_*.db, defaults_*.db, registers.{db,txt}, per die
+# tilegrid.json + colmap.json, the connectivity / site-type / mux-group
+# exports (when run) and the per part package_pins.csv files (when the
+# package-pin export was run), and writes README.md (provenance, dies
+# and devices, per die check numbers from build/logs/check_<die>.log)
+# and COPYING (CC0, as prjuray-db).  Existing database files in <outdir>
+# are replaced; its .git is left alone.
 set -eu
 if [ $# -ne 3 ]; then
     echo "usage: $0 <arch> <outdir> <source commit>" >&2
@@ -74,12 +76,63 @@ if [ -d "$sitestypes" ]; then
         cp -p "$sitestypes/wire_intents.json" "$out/"
     fi
 fi
+# Package pins (generic/dump_packagepins.sh + export_packagepins.py):
+# per part/package package_pins.csv, staged into the prjxray-db
+# per-device-directory layout nested under the die directories
+# (<die>/<part>/package_pins.csv -- the old prjuray-db US+ precedent,
+# the die association kept because one die dir covers multiple
+# devices).  Absent when the package-pin export has not been run.
+pinsrc=$db/packagepins
+if [ -d "$pinsrc" ]; then
+    python3 - "$pinsrc" "$out" "$top/build/meta/die_groups.json" \
+        "$top/build/meta/parts.txt" <<'PYEOF'
+import json, os, shutil, sys
+src, out, groups_path, parts_path = sys.argv[1:5]
+groups = json.load(open(groups_path))
+# part -> die from the die registry: the devices of a group, their
+# parts from parts.txt (never hardcoded).
+dev_parts = {}
+if os.path.exists(parts_path):
+    for line in open(parts_path):
+        p = line.split()
+        if len(p) >= 5:
+            dev_parts.setdefault(p[3], []).append(p[0])
+else:
+    # Loud, not silent: without parts.txt only the die_groups
+    # canonical part of each device can be mapped to its die.
+    print('package_pins: WARNING: no parts.txt at publish time -- '
+          'staging only the canonical part of each device (the other '
+          'speed-grade part directories get no package_pins.csv)',
+          file=sys.stderr)
+parts_of = {}
+for g in groups:
+    die = g['devices'][0]['device']
+    for d in g['devices']:
+        for part in dev_parts.get(d['device'], [d.get('part')]):
+            parts_of[part] = die
+n = 0
+for name in sorted(os.listdir(src)):
+    if not name.endswith('.csv'):
+        continue
+    die = parts_of.get(name[:-len('.csv')])
+    if die is None:
+        print(f'package_pins: {name}: no die for the part',
+              file=sys.stderr)
+        continue
+    dst = os.path.join(out, die, name[:-len('.csv')])
+    os.makedirs(dst, exist_ok=True)
+    shutil.copy(os.path.join(src, name),
+                os.path.join(dst, 'package_pins.csv'))
+    n += 1
+print(f'staged {n} package_pins.csv files')
+PYEOF
+fi
 
 cp "$top/generic/export/CC0-1.0.txt" "$out/COPYING"
 
 built=$(find "$db" -maxdepth 1 -name 'segbits_*.db' -printf '%TY-%Tm-%Td %TH:%TM\n' | sort | tail -n 1)
 python3 - "$arch" "$out" "$commit" "$built" "$top" "${dies[@]}" <<'EOF'
-import json, os, re, statistics, sys
+import glob, json, os, re, statistics, sys
 arch, out, commit, built, top = sys.argv[1:6]
 dies = sys.argv[6:]
 groups = json.load(open(os.path.join(top, 'build/meta/die_groups.json')))
@@ -107,6 +160,8 @@ nconn = len([f for f in os.listdir(out) if f.startswith('tile_type_')])
 nsitest = len([f for f in os.listdir(out)
                if f.startswith('site_type_')])
 nmux = len([f for f in os.listdir(out) if f.startswith('muxgroup_')])
+npins = len(glob.glob(os.path.join(out, '*', '*',
+                                   'package_pins.csv')))
 connrows = ''
 if nconn:
     connrows = (
@@ -151,6 +206,17 @@ if nmux:
         'a group may be selected per site instance; a `parked` group '
         '(the INT interconnect muxes) also allows no input selected |\n'
     ).format(nmux=nmux)
+pinrows = ''
+if npins:
+    pinrows = (
+        '| `<die>/<part>/package_pins.csv` ({npins} files) | per '
+        'part/package: the package pin -> IO bank / site / tile / '
+        'pin-function map (prjxray-db schema). Only site-mapped pins '
+        'are listed: pins the object model does not map to a site '
+        '(transceiver lanes on parts where `get_sites` returns none -- '
+        'the old prjuray-db dropped them silently) are counted in the '
+        'export report, not exported |\n'
+    ).format(npins=npins)
 readme = f"""# prjuray-db-{arch.lower()}: {arch} bit database
 
 Bitstream documentation database for the AMD (Xilinx) {arch} dies available
@@ -173,7 +239,7 @@ send reports and changes to the Project U-Ray repository.
 | `registers.db`, `registers.txt` | configuration register settings (`BITSTREAM.*` properties) |
 | `<die>/tilegrid.json` | per die: every tile with its type, grid position and bit ranges (frame base address, frame count, bit offset and bit count within the frames) |
 | `<die>/colmap.json` | per die: grid column to frame column map |
-""" + connrows + siterows + muxrows + wirerows + """
+""" + connrows + siterows + muxrows + wirerows + pinrows + """
 
 Tile types found only at the bottom and top edge of a clock region row, which
 have a different layout at each edge, split into two types: the top instances

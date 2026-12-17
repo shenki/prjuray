@@ -97,6 +97,22 @@ muxgroup_&lt;type&gt;.json
     at family level; the file names are never ``mask_*.db`` (that name
     means tile bit-ownership in this ecosystem).
 
+package_pins.csv
+    The package-pin map, produced by
+    :source:`generic/python/export_packagepins.py` from
+    :source:`generic/tcl/dump_packagepins.tcl` dumps (run by
+    :source:`generic/dump_packagepins.sh`): the prjxray-db schema
+    ``pin, bank, site, tile, pin_function`` -- one row per
+    site-mapped package pin, natural-sorted by pin name.  One Vivado
+    run per (device, package): the speed / temperature grade does not
+    change the file, so every part of a group gets the same CSV.
+    Pins the object model does not map to a site (the
+    ``fuzzers/005-pins`` skip case -- the old prjuray-db silently
+    dropped its fabric-GT rows this way) are excluded from the CSV
+    and counted in the export report.  Published per part directory
+    (``<die>/<part>/package_pins.csv`` -- the prjxray-db
+    per-device-directory convention nested under the die directories).
+
 Documentation model
 ===================
 
