@@ -22,6 +22,7 @@ flag nothing here runs and the output is unchanged.
 import argparse
 import collections
 import json
+import multiprocessing
 import os
 import sys
 
@@ -497,14 +498,18 @@ def main():
             for idx, inp in enumerate(inputs)]
     if args.jobs > 1 and len(todo) > 1:
         # Forked workers share the collector and the database, loaded
-        # here once (copy on write).
+        # here once (copy on write).  The fork context is requested
+        # explicitly: Python 3.14 defaults to forkserver, whose workers
+        # re-import this module and would see _CHECK as None.
         if not args.ref:
             col.rmap
             kidx, keys = col_region_keys(col)
             for tt, k in keys:
                 db.codes(tt, k)
         from concurrent.futures import ProcessPoolExecutor
-        ex = ProcessPoolExecutor(min(args.jobs, len(todo)))
+        ex = ProcessPoolExecutor(
+            min(args.jobs, len(todo)),
+            mp_context=multiprocessing.get_context('fork'))
         results = ex.map(_check_one, todo)
     else:
         ex = None
