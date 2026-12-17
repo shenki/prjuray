@@ -26,6 +26,7 @@ the bitstream.
 | Package pins | `tcl/dump_packagepins.tcl`, run by `dump_packagepins.sh`, `python/export_packagepins.py` | `build/meta/packagepins/<part>.txt`, `build/db/<arch>/packagepins/<part>.csv` |
 | Mux groups | `python/export_muxgroups.py` (the segbits SP-feature correlations; optional site-pip topology and design corpus) | `build/db/<arch>/sitetypes/muxgroup_<tiletype>.json`, `build/logs/muxgroups_<arch>.md` |
 | Checking / decoding | `python/check.py` | undocumented bit report, FASM, mux-group violations (`--muxgroups`) |
+| External bit-position cross-check | `python/bitfiltrator_xcheck.py` (reference data: bitfiltrator, EPFL VLSC, MIT) | `--out` report: LUT/FF/BRAM position agreement vs the published bitfiltrator tables (gate G5-bitfiltrator) |
 | FASM disassembly | `python/bit2fasm.py` (naming layer `python/fasmnames.py`) | canonical `.fasm` text, decode report, unknown-bit annotations |
 | FASM assembly | `python/fasm2frames.py` (library `python/fasmasm.py`), `python/export_required_features.py` | frames (`.frm` text / bits.npz-shape `.npz`), per-die `required_features.fasm` + raw-bits sidecar |
 | Tile grid A/B test | `tg_eval.sh <variant> <die> <tilegrid.json>` (single die DBs, `check.py`, `python/check_cmp.py`) | `build/tilegrid_exp/dbeval/{inst,<variant>}_<die>/` |

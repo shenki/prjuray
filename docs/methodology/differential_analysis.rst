@@ -75,6 +75,12 @@ used to build them (:source:`generic/python/check.py`).  A set bit is
 (:source:`generic/ci.sh`) runs a minute-or-two check on three test dies
 (xa7s15, xazu1eg, xcku025) against golden summaries.
 
+Gate **G5-bitfiltrator** (external validation of the CLE/BRAM segbits):
+:source:`generic/python/bitfiltrator_xcheck.py` compares the published
+LUT/FF/BRAM INIT positions against the independently published bitfiltrator
+tables (EPFL VLSC, MIT), classifying unnamed positions as default-classified
+or truly missing.
+
 Cross-check against prjxray-db
 ==============================
 
