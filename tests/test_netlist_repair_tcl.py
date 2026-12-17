@@ -11,47 +11,47 @@ macro leaves a NET OF THE MACRO ITSELF (parent = the DSP cell,
 DRIVER_COUNT=1, ROUTE_STATUS=CONFLICTS after routing) -- so the
 DRIVER_COUNT==0 / ROUTE_STATUS==NODRIVER filters find nothing and
 nl_fix_dangling never fires -- yet DRC RTSTAT-4 kills write_bitstream.
-Two pin states must both be caught by the batched leaf-driver test:
+Two pin states must both be caught by the leaf-driver test:
 fresh state (the pin has no net object at all) and built state (its
 macro-internal net has no leaf OUT pin).  Cascade pins float
 deliberately in the generator (experiments: zero flagged nets from
 cascade floats) and must stay untouched; CARRYIN is non-cascade under
 the CASCADE_PINS regexp and is tied like any other non-cascade pin.
 
-Covered: (a) floating non-cascade INs (both states) are connected to
-the constant net and counted ("dspfloat N" in the log); (b) cascade
-floats untouched; (c) a clean design is silent (no "dspfloat N" line,
-no connects; the per-run "dspfloat-scan" timing line is present);
-(d) empty-net pins (fresh state) are caught via the set-difference
-path; (e) SCALE: 50 DSP48E2 cells x the full 267-pin IN set (~13.4k
-pins, over the 8000-name chunk size so the chunks= field must show
-chunking active), every non-cascade IN driven -- the stub counts every
-Vivado invocation and the chunked scan stays at its fixed bounded-chunk
-cost (<= 25), while the per-pin mutant costs ~3 per pin and fails here
-(the small cases cannot see it); (e1) PRISTINE: DSP pins but no nets
-at all -- the nets-empty guards skip class (b) and every floating pin
-is tied, with the nets=0 anomaly named in the timing line; (e2) NETS
-WITHOUT LEAF OUT PINS -- the empty-driven-set path ties the IN pins of
-the driverless nets.  A floating non-cascade OUT pin (d0/P[0], no
-net) in case_tie/case_clean/case_scale pins the scan's DIRECTION == IN
-filter: a mutant dropping the filter ties it (mutation T4 fails).
-Mutation checks: deleting the scan fails the small cases; the per-pin
-mutant fails the scale case; removing an empty-collection guard trips
-the stub's Vivado strictness (17-161) in e1/e2.
+Object-token stub: the s3 retry proved pin NAME strings do not resolve
+for -of_objects on these pins in this Vivado (a chunked name-string
+get_nets came back empty for ~190k names and the unguarded scan then
+tied 189,787 connected pins).  The stub therefore hands out opaque
+"@<name>" object tokens from get_cells/get_pins/get_nets; a raw name
+passed to -of_objects does NOT resolve (contributes nothing), so an
+object->name regression in the proc fails the tests instead of passing
+silently.  get_property also rejects an empty object argument with the
+real Vivado error ("Common 17-161 ... 'object'"), so a dropped
+empty-collection guard trips it too.  The stub logs every -of_objects
+call as "cmd of=<n> obj=<m>"; the scale case asserts obj == on every
+call (full object markers).
 
-Stub evolution for the batched scan: get_property grows collection
-list-mode (values paired by index with the input collection; the
-raw-single-value fidelity for single-object calls -- det.tcl matched
-the cascade regexp on bus pin names like ACIN[0] -- stays), get_nets
--of_objects returns the union over a pin collection (drivers included,
-so leaf OUT pins map back to their nets), get_pins -of_objects on a
-net object returns the pins on that net, and every stub command
-counts its invocation.  Vivado strictness is emulated: a command
-whose object argument is an empty list raises "Common 17-161 Invalid
-option value '' specified for 'object'" -- the exact failure the
-first batched scan hit on the real designs (an empty bulk result
-reached get_property), so an empty-collection regression in the proc
-fails the tests instead of passing silently.
+Covered: (a) floating non-cascade INs (both states) tied and counted
+("dspfloat N"); (b) cascade floats untouched; (c) a clean design is
+silent (no count line; the per-run "dspfloat-scan" timing line is
+present); (d) empty-net pins (fresh state) caught via the set-difference
+path; (e) SCALE: 50 DSP48E2 cells x the full 267-pin IN set (~13.4k
+pins), clean -- invocation count stays bounded (<= 25) while the
+per-pin mutant costs ~3 per pin and fails here; (e1) PRISTINE: pins but
+no nets -- guards skip cleanly, everything non-cascade tied, anomaly
+named in the timing line; (e2) NETS WITHOUT LEAF OUT PINS -- the empty
+driven-set path ties the driverless nets' IN pins; (e3) SUSPECT: the
+nets query comes back empty despite pins existing (stub knob, the s3
+regression) -- the sanity cap (F > max(4096, N/4)) refuses the tie and
+logs "dspfloat-suspect F of N".  A floating non-cascade OUT pin
+(d0/P[0], no net) in case_tie/case_clean/case_scale pins the query's
+DIRECTION == IN filter: a mutant dropping it ties the OUT pin.
+
+Mutation checks: deleting the scan fails the small cases; the per-pin
+mutant fails the scale count; removing the sanity cap fails e3; the
+object->name mutant fails the scale marker assertion (and the tie-set
+assertions of the small cases); removing an empty-collection guard
+trips the stub's 17-161 strictness in e1/e3.
 
 Skipped when tclsh is not installed (as in tests/test_connectivity_tcl.py).
 """
@@ -65,22 +65,36 @@ import pytest
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TCL = os.path.join(REPO, 'generic', 'tcl', 'netlist.tcl')
 
-# The stub harness: minimal Vivado command stubs (get_cells / get_pins /
-# get_nets / get_property) with the call shapes the batched
-# nl_fix_dsp_float uses -- including the -leaf semantics (a net's
-# macro-internal driver is not a leaf pin: nets without a leaf OUT pin
-# are "floating" per the tested detector) -- then the real netlist.tcl
-# is sourced, nl_tie_gnd is replaced by a recorder, and the case named
-# in argv runs.  argv: <netlist.tcl> <case> <logpath>.
+# The stub harness: Vivado command stubs over a name-keyed fake DB with
+# opaque "@name" object tokens at the command boundary, then the real
+# netlist.tcl is sourced, nl_tie_gnd is replaced by a recorder (it
+# records the underlying names), and the case named in argv runs.
+# argv: <netlist.tcl> <case> <logpath>.
 STUB = r'''
-# Vivado strictness (the re-smoke failure): an empty object argument
-# is rejected with 17-161.  The proc's guards must keep every call
+# Vivado strictness (the s2/s4 failure): an empty object argument is
+# rejected with 17-161.  The proc's guards must keep every call
 # non-empty; a dropped guard trips here instead of passing silently.
 proc die17161 {} {
     set msg {ERROR: [Common 17-161] Invalid option value ''}
     append msg " specified for 'object'"
     error $msg
 }
+
+# -of_objects call log: "cmd of=<n> obj=<m>" -- the scale case
+# asserts m == n on every call (objects only).
+set ::CLOG [list]
+proc logof {cmd objs} {
+    set n [llength $objs]
+    set k 0
+    foreach o $objs {
+        if {[string match "@*" $o]} { incr k }
+    }
+    lappend ::CLOG "$cmd of=$n obj=$k"
+}
+
+# e3 knob: 1 makes the nets query come back empty despite pins
+# existing -- the s3-retry malfunction shape.
+set ::EMPTYNETS 0
 
 proc get_cells args {
     incr ::CALLS
@@ -92,9 +106,29 @@ proc get_cells args {
     }
     set res [list]
     foreach c [lsort [array names ::CREF]] {
-        if {$want eq "" || $::CREF($c) eq $want} { lappend res $c }
+        if {$want eq "" || $::CREF($c) eq $want} { lappend res "@$c" }
     }
     return $res
+}
+
+# One filter clause at a time: DIRECTION == X, REF_PIN_NAME !~ <re>
+# (the in-query cascade filter) or REF_PIN_NAME == <v>; a conjunction
+# must satisfy every present clause.
+proc pinmatch {pin f} {
+    set rp [lindex [split $pin /] end]
+    if {$f eq ""} { return 1 }
+    if {[regexp {DIRECTION == (\w+)} $f - d]} {
+        if {![info exists ::PDIR($pin)] || $::PDIR($pin) ne $d} {
+            return 0
+        }
+    }
+    if {[regexp {REF_PIN_NAME !~ (.+)} $f - re]} {
+        if {[regexp $re $rp]} { return 0 }
+    }
+    if {[regexp {REF_PIN_NAME == (\S+)} $f - v]} {
+        if {$v ne $rp} { return 0 }
+    }
+    return 1
 }
 
 proc get_pins args {
@@ -103,38 +137,39 @@ proc get_pins args {
     if {$i < 0} { return [list] }
     set objs [lindex $args [expr {$i + 1}]]
     if {![llength $objs]} { die17161 }
-    set dir ""
-    set j [lsearch $args -filter]
-    if {$j >= 0} {
-        set f [lindex $args [expr {$j + 1}]]
-        if {[regexp {DIRECTION == (\w+)} $f - d]} { set dir $d }
-    }
+    logof get_pins $objs
     set leaf [expr {[lsearch $args -leaf] >= 0}]
+    set f ""
+    set j [lsearch $args -filter]
+    if {$j >= 0} { set f [lindex $args [expr {$j + 1}]] }
     set res [list]
     foreach o $objs {
+        if {![string match "@*" $o]} {
+            # A raw name does not resolve for these objects in this
+            # Vivado (the s3-retry evidence): it contributes nothing.
+            continue
+        }
+        set n [string range $o 1 end]
         if {$leaf} {
             # A net: its leaf OUT pins (empty when the only driver is
-            # macro-internal; det.tcl showed get_pins -of_objects ""
-            # returns empty -- but the strict stub rejects "" outright,
-            # which is what Vivado does).
-            if {[info exists ::NETOUT($o)]} {
-                foreach p $::NETOUT($o) {
-                    if {$dir eq "" || $::PDIR($p) eq $dir} { lappend res $p }
+            # macro-internal).
+            if {[info exists ::NETOUT($n)]} {
+                foreach p $::NETOUT($n) {
+                    if {[pinmatch $p $f]} { lappend res "@$p" }
                 }
             }
             continue
         }
-        if {[info exists ::CPINS($o)]} {
+        if {[info exists ::CPINS($n)]} {
             # A cell: its pins.
-            foreach p $::CPINS($o) {
-                if {$dir eq "" || $::PDIR($p) eq $dir} { lappend res $p }
+            foreach p $::CPINS($n) {
+                if {[pinmatch $p $f]} { lappend res "@$p" }
             }
         } else {
             # A net object: the pins on it (loads + leaf drivers).
             foreach p [array names ::PINNET] {
-                if {$::PINNET($p) eq $o \
-                        && ($dir eq "" || $::PDIR($p) eq $dir)} {
-                    lappend res $p
+                if {$::PINNET($p) eq $n && [pinmatch $p $f]} {
+                    lappend res "@$p"
                 }
             }
         }
@@ -148,11 +183,16 @@ proc get_nets args {
     if {$i >= 0} {
         set objs [lindex $args [expr {$i + 1}]]
         if {![llength $objs]} { die17161 }
-        # The union over the pin collection (PINNET covers load pins
-        # and driver pins alike, so leaf OUT pins map back to nets).
+        logof get_nets $objs
+        if {$::EMPTYNETS} { return [list] }
+        # The union over the pin tokens (PINNET covers load pins and
+        # driver pins alike, so leaf OUT pins map back to nets); raw
+        # names do not resolve.
         set res [list]
         foreach o $objs {
-            if {[info exists ::PINNET($o)]} { lappend res $::PINNET($o) }
+            if {![string match "@*" $o]} continue
+            set n [string range $o 1 end]
+            if {[info exists ::PINNET($n)]} { lappend res "@$::PINNET($n)" }
         }
         return [lsort -unique $res]
     }
@@ -164,6 +204,7 @@ proc get_property {prop objs} {
     if {![llength $objs]} { die17161 }
     set res [list]
     foreach o $objs {
+        if {[string match "@*" $o]} { set o [string range $o 1 end] }
         if {$prop eq "REF_PIN_NAME"} {
             lappend res [lindex [split $o /] end]
             continue
@@ -184,13 +225,16 @@ proc get_property {prop objs} {
     return $res
 }
 
-# The real script, then the tie path replaced by a recorder (the
-# constants themselves are proven-reachable; this test is about which
-# pins the detector finds and how many queries it costs).
+# The real script, then the tie path replaced by a recorder: it stores
+# the underlying names (the token bijection keeps the assertions in
+# name form; this test is about WHICH pins the detector finds).
 source [lindex $argv 0]
 proc nl_tie_gnd {pins} {
     global TIED
-    lappend TIED {*}$pins
+    foreach p $pins {
+        if {[string match "@*" $p]} { set p [string range $p 1 end] }
+        lappend TIED $p
+    }
 }
 
 set LOGPATH [lindex $argv 2]
@@ -206,18 +250,68 @@ proc log_has {substr} {
     return [string match "*$substr*" $txt]
 }
 
+proc log_txt {} {
+    global LOGPATH
+    set lf [open $LOGPATH r]
+    set txt [read $lf]
+    close $lf
+    return $txt
+}
+
+# The scale/suspect DB: $count DSP48E2 cells with the full IN pin set
+# (169 non-cascade + 98 cascade = 267 pins), the non-cascade INs driven
+# on one shared net kdrv (leaf driver o0/O), the cascades and one
+# non-cascade OUT pin (P[0], no net) floating.
+proc build_dsps {count} {
+    set noncasc {}
+    foreach {pre n} {A 30 B 18 C 48 D 27 OPMODE 9 ALUMODE 4 INMODE 5 \
+                     CARRYINSEL 3} {
+        for {set i 0} {$i < $n} {incr i} { lappend noncasc $pre\[$i\] }
+    }
+    foreach p {CLK CARRYIN CEA1 CEA2 CEAD CEALUMODE CEB1 CEB2 CEC
+               CECARRYIN CECTRL CED CEINMODE CEM CEP RSTA RSTALLCARRYIN
+               RSTALUMODE RSTB RSTC RSTCTRL RSTD RSTINMODE RSTM RSTP} {
+        lappend noncasc $p
+    }
+    set casc {}
+    foreach {pre n} {ACIN 30 BCIN 18 PCIN 48} {
+        for {set i 0} {$i < $n} {incr i} { lappend casc $pre\[$i\] }
+    }
+    lappend casc CARRYCASCIN MULTSIGNIN
+    array set ::CREF {o0 LUT6}
+    array set ::CPINS {o0 {o0/I0 o0/O}}
+    array set ::PDIR {{o0/I0} IN {o0/O} OUT}
+    array set ::PINNET {{o0/O} kdrv}
+    array set ::NETOUT {kdrv {o0/O}}
+    for {set i 0} {$i < $count} {incr i} {
+        set d d$i
+        set ::CREF($d) DSP48E2
+        set cp {}
+        foreach p $noncasc {
+            set pin $d/$p
+            lappend cp $pin
+            set ::PDIR($pin) IN
+            set ::PINNET($pin) kdrv
+        }
+        foreach p $casc {
+            set pin $d/$p
+            lappend cp $pin
+            set ::PDIR($pin) IN
+        }
+        set ::PDIR($d/P\[0\]) OUT
+        lappend cp $d/P\[0\]
+        set ::CPINS($d) $cp
+    }
+}
+
 # (a) Floating non-cascade INs get connected to nl_const0 and counted:
 # d0/ALUMODE[0] has no net object (fresh state: the set-difference of
-# the batched scan), d0/A[0]'s net is macro-internal (no leaf OUT pin,
-# built state: the net-without-driver branch), d0/A[1] is driven;
-# the cascade floats (d0/ACIN[*]) and the OUT pins are not scanned --
-# d0/P[0] is a FLOATING NON-CASCADE OUT pin (no net): the scan's
-# DIRECTION == IN filter is the only thing keeping it out, so a
-# mutant that drops the filter ties it and the set/log assertions
-# below fail (mutation T4); d0/ACOUT[0] is a cascade OUT (skipped by
-# the regexp either way); the LUT6's unconnected input is out of
-# scope (DSP48E2 only).  PINNET covers the driver pin too (g0/G on
-# kdrv): the batched scan maps leaf OUT pins back to their nets.
+# the scan), d0/A[0]'s net is macro-internal (no leaf OUT pin, built
+# state: the net-without-driver branch), d0/A[1] is driven; the cascade
+# floats (d0/ACIN[*]) and the OUT pins are not scanned -- d0/P[0] is a
+# FLOATING NON-CASCADE OUT pin (no net): the query's DIRECTION == IN
+# filter is the only thing keeping it out, so a mutant that drops the
+# filter ties it and the assertions below fail (mutation T4).
 proc case_tie {} {
     global TIED
     array set ::CREF {d0 DSP48E2 f0 LUT6}
@@ -292,7 +386,7 @@ proc case_clean {} {
     nl_fix_dsp_float
     if {[llength $TIED]} { error "clean: tied $TIED" }
     if {[log_has "dspfloat "]} { error "clean: logged a count line" }
-    if {![regexp {dspfloat-scan \d+ ms nets=\d+ chunks=\d+} [log_txt]]} {
+    if {![regexp {dspfloat-scan \d+ ms nets=\d+} [log_txt]]} {
         error "clean: scan line malformed"
     }
     puts OK
@@ -320,67 +414,18 @@ proc case_empty {} {
     puts OK
 }
 
-proc log_txt {} {
-    global LOGPATH
-    set lf [open $LOGPATH r]
-    set txt [read $lf]
-    close $lf
-    return $txt
-}
-
-# (e) Scale: 50 DSP48E2 cells x the full IN pin set (169 non-cascade +
-# 98 cascade = 267 pins each, ~13.4k pins), every non-cascade IN driven
-# on one shared net plus a floating non-cascade OUT pin per cell (the
-# IN-filter mutant ties those too).  The stub counts every Vivado
-# invocation: the chunked scan costs a fixed bounded-chunk budget
-# regardless of the pin count (asserted <= 25; 50 cells put 8,450
-# non-cascade names over the 8000-name chunk size, so the timing
-# line's chunks= field must show >= 2 -- a chunk-removal mutant
-# collapses it to 1 and fails here; the per-pin mutant costs ~3 calls
-# per pin and fails on the count).  The small cases cannot see either.
+# (e) Scale: 50 DSP48E2 cells x the full IN pin set (~13.4k pins),
+# clean.  The stub counts every Vivado invocation: the object-based
+# scan costs a constant query budget regardless of the pin count
+# (asserted <= 25); the per-pin mutant costs ~3 calls per pin and
+# fails here -- the small cases cannot see that.  Every -of_objects
+# call must carry full object markers (obj == on): the name-string
+# form is the s3-retry failure shape, and the stub resolves only
+# objects (names contribute nothing -> nets=0 -> a suspect line, which
+# is asserted absent too).
 proc case_scale {} {
     global TIED CALLS
-    set noncasc {}
-    foreach {pre n} {A 30 B 18 C 48 D 27 OPMODE 9 ALUMODE 4 INMODE 5 \
-                     CARRYINSEL 3} {
-        for {set i 0} {$i < $n} {incr i} { lappend noncasc $pre\[$i\] }
-    }
-    foreach p {CLK CARRYIN CEA1 CEA2 CEAD CEALUMODE CEB1 CEB2 CEC
-               CECARRYIN CECTRL CED CEINMODE CEM CEP RSTA RSTALLCARRYIN
-               RSTALUMODE RSTB RSTC RSTCTRL RSTD RSTINMODE RSTM RSTP} {
-        lappend noncasc $p
-    }
-    set casc {}
-    foreach {pre n} {ACIN 30 BCIN 18 PCIN 48} {
-        for {set i 0} {$i < $n} {incr i} { lappend casc $pre\[$i\] }
-    }
-    lappend casc CARRYCASCIN MULTSIGNIN
-    # Driver cell o0 (LUT6): the only leaf OUT on the shared net kdrv.
-    array set ::CREF {o0 LUT6}
-    array set ::CPINS {o0 {o0/I0 o0/O}}
-    array set ::PDIR {{o0/I0} IN {o0/O} OUT}
-    array set ::PINNET {{o0/O} kdrv}
-    array set ::NETOUT {kdrv {o0/O}}
-    for {set i 0} {$i < 50} {incr i} {
-        set d d$i
-        set ::CREF($d) DSP48E2
-        set cp {}
-        foreach p $noncasc {
-            set pin $d/$p
-            lappend cp $pin
-            set ::PDIR($pin) IN
-            set ::PINNET($pin) kdrv
-        }
-        foreach p $casc {
-            set pin $d/$p
-            lappend cp $pin
-            set ::PDIR($pin) IN
-        }
-        # A floating non-cascade OUT pin (no net): out of scan.
-        set ::PDIR($d/P\[0\]) OUT
-        lappend cp $d/P\[0\]
-        set ::CPINS($d) $cp
-    }
+    build_dsps 50
     set ::CALLS 0
     nl_fix_dsp_float
     if {[llength $TIED]} { error "scale: tied $TIED (IN filter?)" }
@@ -388,16 +433,21 @@ proc case_scale {} {
         error "scale: $::CALLS Vivado invocations (> 25): per-pin scan?"
     }
     if {[log_has "dspfloat "]} { error "scale: logged a count line" }
-    if {![regexp {dspfloat-scan (\d+) ms nets=(\d+) chunks=(\d+)} \
-            [log_txt] - ms nn k]} {
+    if {[log_has "dspfloat-suspect"]} { error "scale: suspect logged" }
+    if {![regexp {dspfloat-scan \d+ ms nets=\d+} [log_txt]]} {
         error "scale: scan line malformed"
     }
-    if {$k < 2} { error "scale: chunking not active (chunks=$k)" }
-    puts "scale calls=$::CALLS chunks=$k OK"
+    foreach e $::CLOG {
+        set m [regexp {of=(\d+) obj=(\d+)} $e - n k]
+        if {!$m || $n ne $k} {
+            error "scale: non-object -of_objects args: $e"
+        }
+    }
+    puts "scale calls=$::CALLS OK"
 }
 
 # (e1) Pristine state: DSP cells with pins but NO nets at all -- the
-# bulk get_nets comes back empty, the nets-empty guards must skip
+# bulk nets query comes back empty, the nets-empty guards must skip
 # class (b) without calling any command with an empty object argument
 # (the strict stub raises 17-161 on those), every non-cascade pin is
 # floating (fresh state) and gets tied, and the timing line names the
@@ -416,7 +466,7 @@ proc case_pristine {} {
         error "pristine: got [lsort $TIED] want $want"
     }
     if {![log_has "dspfloat 3"]} { error "pristine: log lacks 'dspfloat 3'" }
-    if {![regexp {dspfloat-scan \d+ ms nets=0 chunks=\d+ with \d+ DSPs} \
+    if {![regexp {dspfloat-scan \d+ ms nets=0 with \d+ DSPs} \
             [log_txt]]} {
         error "pristine: anomaly line malformed"
     }
@@ -426,7 +476,7 @@ proc case_pristine {} {
 # (e2) Nets exist but have no leaf OUT pins at all: the driven set is
 # empty (the leafout->nets query must be skipped, not called with an
 # empty object), so every net is driverless and the floating pins of
-# those nets get tied (the built-state class, bulk path).
+# those nets get tied (the built-state class).
 proc case_nodriver {} {
     global TIED
     array set ::CREF {d0 DSP48E2}
@@ -440,9 +490,33 @@ proc case_nodriver {} {
         error "nodriver: got [lsort $TIED] want $want"
     }
     if {![log_has "dspfloat 2"]} { error "nodriver: log lacks 'dspfloat 2'" }
-    if {![regexp {dspfloat-scan \d+ ms nets=1 chunks=\d+} \
-            [log_txt]]} {
+    if {![regexp {dspfloat-scan \d+ ms nets=1} [log_txt]]} {
         error "nodriver: scan line malformed"
+    }
+    puts OK
+}
+
+# (e3) Malfunctioning-scan simulation -- the s3-retry regression: the
+# nets query comes back empty despite DSP pins existing (stub knob).
+# Every non-cascade pin would "float" (N = 5070 > 4096, so F = N
+# exceeds the cap): the sanity cap must refuse the tie, log
+# "dspfloat-suspect F of N", and keep the run contract (anomaly-
+# marked timing line, no count line).
+proc case_suspect {} {
+    global TIED
+    set ::EMPTYNETS 1
+    build_dsps 30
+    nl_fix_dsp_float
+    if {[llength $TIED]} {
+        error "suspect: tied [llength $TIED] pins (cap missing?)"
+    }
+    if {![regexp {dspfloat-suspect \d+ of \d+} [log_txt]]} {
+        error "suspect: no suspect line"
+    }
+    if {[log_has "dspfloat "]} { error "suspect: logged a count line" }
+    if {![regexp {dspfloat-scan \d+ ms nets=0 with \d+ DSPs} \
+            [log_txt]]} {
+        error "suspect: anomaly line malformed"
     }
     puts OK
 }
@@ -455,6 +529,7 @@ switch -- [lindex $argv 1] {
     scale     { case_scale }
     pristine  { case_pristine }
     nodriver  { case_nodriver }
+    suspect   { case_suspect }
     default   { error "unknown case [lindex $argv 1]" }
 }
 '''
@@ -513,11 +588,11 @@ def test_safety_net_empty_net_pins(tmp_path):
 @pytest.mark.skipif(shutil.which('tclsh') is None,
                     reason='tclsh not installed')
 def test_safety_net_scale_query_count(tmp_path):
-    """(e) ~13.4k IN pins over 50 DSP48E2 cells (over the 8000-name
-    chunk size): the chunked scan stays at its fixed bounded-chunk
-    cost (<= 25 Vivado invocations, chunks >= 2 asserted in the case);
-    the per-pin mutant (~3 calls per pin) and a chunk-removal mutant
-    fail here."""
+    """(e) ~13.4k IN pins over 50 DSP48E2 cells: the object-based scan
+    stays at its constant query budget (<= 25 Vivado invocations,
+    asserted in the case) and every -of_objects call carries full
+    object markers; the per-pin mutant (~3 calls per pin) and an
+    object->name regression fail here."""
     proc = run_case(tmp_path, 'scale')
     assert proc.returncode == 0, proc.stderr
     assert 'OK' in proc.stdout
@@ -541,9 +616,19 @@ def test_safety_net_pristine_state(tmp_path):
                     reason='tclsh not installed')
 def test_safety_net_nets_without_drivers(tmp_path):
     """(e2) Nets with no leaf OUT pins at all: the empty driven-set
-    path ties the IN pins of the driverless nets (built-state class,
-    bulk path)."""
+    path ties the IN pins of the driverless nets (built-state class)."""
     proc = run_case(tmp_path, 'nodriver')
+    assert proc.returncode == 0, proc.stderr
+    assert 'OK' in proc.stdout
+
+
+@pytest.mark.skipif(shutil.which('tclsh') is None,
+                    reason='tclsh not installed')
+def test_safety_net_suspect_cap(tmp_path):
+    """(e3) The s3-retry regression (nets query empty despite pins):
+    the sanity cap refuses the tie (F = N > max(4096, N/4)) and logs
+    dspfloat-suspect instead of corrupting a healthy netlist."""
+    proc = run_case(tmp_path, 'suspect')
     assert proc.returncode == 0, proc.stderr
     assert 'OK' in proc.stdout
 
@@ -552,10 +637,10 @@ def test_safety_net_nets_without_drivers(tmp_path):
                     reason='tclsh not installed')
 def test_safety_net_timing_line(tmp_path):
     """The per-run dspfloat-scan timing line (the F2 measurement the
-    pilots collect): ms + nets + chunks fields on a clean run, and no
-    dspfloat count line (nonzero-only)."""
+    pilots collect): ms + nets fields on a clean run, and no dspfloat
+    count line (nonzero-only)."""
     proc = run_case(tmp_path, 'clean')
     assert proc.returncode == 0, proc.stderr
     log = (tmp_path / 'dspfloat_clean.log').read_text()
-    assert re.search(r'dspfloat-scan \d+ ms nets=\d+ chunks=\d+', log)
+    assert re.search(r'dspfloat-scan \d+ ms nets=\d+', log)
     assert not re.search(r'^dspfloat \d+', log, re.M)
