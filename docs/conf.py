@@ -263,6 +263,22 @@ intersphinx_mapping = {'https://docs.python.org/': None}
 
 
 def setup(app):
+    # :source:`path` — link to a source file in the repository tree.
+    from docutils import nodes
+    from sphinx import addnodes
+    from sphinx.util.docutils import SphinxRole
+
+    class SourceRole(SphinxRole):
+        def run(self):
+            path = self.text.strip()
+            node = addnodes.pending_xref(
+                '', refdomain='std', reftype='doc', reftarget=path,
+                refexplicit=False)
+            node += nodes.literal(path, path)
+            return [node], []
+
+    app.add_role('source', SourceRole())
+
     github_code_repo = 'https://github.com/SymbiFlow/prjxray/'
     github_code_branch = 'blob/master/'
 
