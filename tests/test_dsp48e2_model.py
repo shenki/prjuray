@@ -2,8 +2,24 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for the DSP48E2 functional-model track (models/dsp48e2).
 
-Stage 1 of the two-model design (feasibility study: ARCHITECTURE.md).
-Four gates, no Vivado:
+Stage 1 of the two-model design (feasibility study: ARCHITECTURE.md):
+port-surface consistency, param legality tables, the rung-1 golden diff
+vs unisim, and the frozen naming convention.  Stage 2 adds the low-model
+gates:
+
+(e) low-model option surface: every DB feature name from the exercised
+    pairs appears as an option of models/dsp48e2/dsp48e2_low.v, names
+    matching param2feature.py exactly (the frozen-naming contract —
+    LOW_OPTIONS inventory), value domains + defaults taken from the
+    DB-domain tables, the recorded gaps (EN_SCAN, din{3,13,23}_VCC)
+    exposed-and-flagged, and no dead options (every option reaches a
+    sub-block).
+(f) rung-2/3-style equivalence: models/dsp48e2/tb/run_low_equiv.sh
+    compares dsp48e2_low against the golden-proven dsp48e2_func over
+    the same 28-case battery + 64-config legal cross-product matrix —
+    skipif-guarded on the same IVERILog convention as the golden diff.
+
+Stage-1 gates, no Vivado:
 
 (a) port-surface consistency: every primitive-view pin of the DSP48E2
     line in build/meta/prims/UltraScalePlus.txt is present in
@@ -34,7 +50,10 @@ import pytest
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MODEL_DIR = os.path.join(REPO_ROOT, 'models', 'dsp48e2')
 MODEL_V = os.path.join(MODEL_DIR, 'dsp48e2_func.v')
+LOW_V = os.path.join(MODEL_DIR, 'dsp48e2_low.v')
+BLOCKS_DIR = os.path.join(MODEL_DIR, 'blocks')
 RUNNER = os.path.join(MODEL_DIR, 'tb', 'run_golden_diff.sh')
+EQUIV_RUNNER = os.path.join(MODEL_DIR, 'tb', 'run_low_equiv.sh')
 PRIMS = os.path.join(REPO_ROOT, 'build', 'meta', 'prims',
                      'UltraScalePlus.txt')
 needs_prims = pytest.mark.skipif(
@@ -42,6 +61,13 @@ needs_prims = pytest.mark.skipif(
     reason='no build-tree prims dump (build/ absent)')
 FIXTURES = os.path.join(MODEL_DIR, 'tests', 'fixtures')
 MAPPING = os.path.join(MODEL_DIR, 'mapping')
+
+# the 13 UG579 sub-blocks (ARCHITECTURE.md §3.1) — one module per file
+LOW_BLOCKS = (
+    'abx_register', 'alu', 'by_register', 'c_register', 'carryinsel_mux',
+    'ctrl_registers', 'm_register', 'mult27x18', 'p_register',
+    'pattern_round', 'reset_tree', 'wxz_muxes', 'xorout',
+)
 
 sys.path.insert(0, os.path.join(FIXTURES))
 sys.path.insert(0, MAPPING)
@@ -59,9 +85,9 @@ def _model_source():
         return f.read()
 
 
-def _module_header(src):
-    """The parameter+port list of module dsp48e2_func."""
-    start = src.index('module dsp48e2_func')
+def _module_header(src, name='dsp48e2_func'):
+    """The parameter+port list of module `name`."""
+    start = src.index('module %s' % name)
     return src[start:src.index(');', start)]
 
 
@@ -71,6 +97,36 @@ def _verilog_params(header):
     return re.findall(
         r'parameter\s+(?:integer\s+|\[[^\]]+\]\s*)?([A-Z_0-9]+)\s*=',
         params)
+
+
+def _low_params_and_defaults(src):
+    """Ordered [(name, default-text)] of dsp48e2_low's option surface.
+
+    The low model's option names carry the DB's lowercase per-bit tie
+    spellings (din0_VCC, cinsel2_GND), so the identifier class here
+    includes a-z (the func model's surface is upper-case only)."""
+    header = _module_header(src, 'dsp48e2_low')
+    params = header[:header.index(') (')]
+    # strip line comments so a commented-out "parameter" cannot count
+    params = '\n'.join(l.split('//')[0] for l in params.splitlines())
+    return re.findall(
+        r'parameter\s+(?:integer\s+|\[[^\]]+\]\s*)?'
+        r'([A-Za-z_][A-Za-z_0-9]*)\s*=\s*([^,\n]+)', params)
+
+
+def _verilog_value(text):
+    """Normalize a Verilog literal/default to a comparable value:
+    sized constants -> int, quoted strings -> str, bare ints -> int."""
+    t = text.strip()
+    if t.startswith('"') and t.endswith('"'):
+        return t[1:-1]
+    m = re.match(r"^(\d*)'([hHbB])([0-9a-fA-F_]+)$", t)
+    if m:
+        digits = m.group(3).replace('_', '')
+        return int(digits, 16 if m.group(2) in 'hH' else 2)
+    if re.match(r'^\d+$', t):
+        return int(t)
+    return t
 
 
 def _verilog_ports(header):
@@ -502,3 +558,208 @@ def test_no_isc_contamination():
                          r'USE, COPY', text, re.IGNORECASE):
                 bad.append(path + ' (ISC license text)')
     assert not bad, bad
+
+
+# ---------------------------------------------------------------------------
+# (e) low-model option surface — the frozen-naming contract (Stage 2)
+# ---------------------------------------------------------------------------
+
+def _low_source():
+    with open(LOW_V) as f:
+        return f.read()
+
+
+def _param_option(param):
+    """Cell-param -> low-option name: the canonical family is the first
+    PARAM_FAMILY spelling (the OPTION_ALIASES collapse direction)."""
+    return p2f.option_name(p2f.PARAM_FAMILY[param][0], param)
+
+
+def test_low_option_surface_matches_inventory():
+    """Every DB feature name from the exercised pairs appears as an
+    option of dsp48e2_low.v, names matching param2feature.py exactly —
+    the low model's parameter surface IS the LOW_OPTIONS inventory
+    (118 options), no more, no less."""
+    names = [n for n, _ in _low_params_and_defaults(_low_source())]
+    assert len(names) == len(set(names)), 'duplicate option names'
+    missing = sorted(set(p2f.LOW_OPTIONS) - set(names))
+    extra = sorted(set(names) - set(p2f.LOW_OPTIONS))
+    assert not missing and not extra, \
+        'surface != LOW_OPTIONS: missing %s, extra %s' % (missing, extra)
+    assert len(names) == 118, len(names)
+    # the exercised pairs map to options by name (cfg-dump families
+    # resolve through CFG_TO_DB_FAMILY first — DB attribution is the
+    # contract, not the cfg grouping)
+    for pair in fixture.CORPUS_PAIRS:
+        family, feature = pair.split('.', 1)
+        fam = p2f.CFG_TO_DB_FAMILY.get((family, feature), family)
+        opt = p2f.option_name(fam, feature)
+        assert opt in names, \
+            'exercised pair %s -> option %s absent from the model' \
+            % (pair, opt)
+
+
+def test_low_option_defaults_match_tables():
+    """Option defaults are the unisim 2020.1 values for the 46
+    cell-param options (so a default-elaborated low model agrees with
+    the default-elaborated func model) and inert values everywhere
+    else: constant ties FALSE, LEVEL observations 0, EN_SCAN NO_SCAN."""
+    defaults = {k: _verilog_value(v)
+                for k, v in _low_params_and_defaults(_low_source())}
+    for param in p2f.DSP_PARAMS:
+        opt = _param_option(param)
+        if param in p2f.UNISIM_DEFAULTS:
+            expected = _verilog_value(p2f.UNISIM_DEFAULTS[param])
+        else:
+            expected = 0  # the 15 IS_* vectors/single bits: zero reset
+        assert defaults.get(opt) == expected, \
+            '%s (%s): default %r != %r' % (param, opt,
+                                           defaults.get(opt), expected)
+    for opt, (_fam, feat) in p2f.LOW_OPTIONS.items():
+        if (feat.startswith('din') or feat.startswith('cinsel')
+                or feat.endswith('_LEVEL')):
+            assert defaults.get(opt) == 0, \
+                'placement-derived option %s must default inert' % opt
+    assert defaults.get('DSP_M_DATA_EN_SCAN') == 'NO_SCAN'
+
+
+def test_low_option_domains_match_tables():
+    """Legality-table coverage for EVERY option, including the new
+    Stage-2 classes: the 46 cell-param options carry the prims-transcribed
+    fixture domains; the per-bit constant ties are TRUE/FALSE; the LEVEL
+    observations are 0/1; EN_SCAN is the recorded NO_SCAN-only domain;
+    data registers are unbounded."""
+    for opt, (fam, feat) in p2f.LOW_OPTIONS.items():
+        dom = p2f.FAMILIES[fam][feat][1]
+        if dom is None:                      # data registers (48-bit)
+            assert feat in ('RND', 'PATTERN', 'MASK'), (opt, dom)
+            continue
+        if isinstance(dom, str) and dom.startswith('VECTOR'):
+            width = int(dom[len('VECTOR'):])
+            assert fixture.LEGAL_VALUES[feat] == (
+                "RANGE:%d'b%s to %d'b%s"
+                % (width, '0' * width, width, '1' * width)), opt
+            continue
+        if feat.startswith('din') or feat.startswith('cinsel'):
+            assert dom == ('TRUE', 'FALSE'), (opt, dom)
+            continue
+        if feat.endswith('_LEVEL'):
+            assert dom == (0, 1), (opt, dom)
+            continue
+        if feat == 'EN_SCAN':
+            assert dom == ('NO_SCAN',), (opt, dom)
+            continue
+        # the 46 cell params: domains == the prims-transcribed fixture
+        assert feat in fixture.LEGAL_VALUES, opt
+        fx = fixture.LEGAL_VALUES[feat]
+        if isinstance(fx, str) and fx.startswith('RANGE'):
+            width = int(re.match(r"RANGE:(\d*)'", fx).group(1))
+            if width == 1:
+                assert dom == (0, 1), (opt, dom)
+            else:
+                assert dom == 'VECTOR%d' % width, (opt, dom)
+        else:
+            assert sorted(str(d) for d in dom) == sorted(fx), \
+                '%s: %r != %r' % (opt, dom, fx)
+
+
+def test_low_gap_options_exposed_and_flagged():
+    """The recorded gaps stay exposed-and-flagged: EN_SCAN (the one
+    exercised pair the DB never names) and din{3,13,23}_VCC (legal
+    options no sampled site exercised); the alias collapse is exactly
+    the five dual-family spellings, canonical = first PARAM_FAMILY."""
+    names = dict(_low_params_and_defaults(_low_source()))
+    assert p2f.DB_UNNAMED_PAIRS == frozenset({'DSP_M_DATA.EN_SCAN'})
+    assert 'DSP_M_DATA_EN_SCAN' in names
+    assert 'FLAGGED' in _low_source(), \
+        'EN_SCAN option must carry its unexercised flag in-file'
+    for gap in p2f.TABLE_DB_GAPS:
+        fam, feat = gap.split('.', 1)
+        assert p2f.option_name(fam, feat) in names, gap
+    assert len(p2f.OPTION_ALIASES) == 5
+    for (fam, feat), (cfam, cfeat) in p2f.OPTION_ALIASES.items():
+        assert (cfam, cfeat) not in p2f.OPTION_ALIASES
+        assert p2f.PARAM_FAMILY[feat][0] == cfam, \
+            'alias canonical %s_%s != first PARAM_FAMILY spelling' \
+            % (cfam, cfeat)
+
+
+def test_low_no_dead_options():
+    """Structural gate: every option reaches a sub-block (port or tie
+    wire) in the composition — no option is declared and dropped."""
+    src = _low_source()
+    header = _module_header(src, 'dsp48e2_low')
+    body = src[src.index(header) + len(header):]
+    dead = [opt for opt in p2f.LOW_OPTIONS
+            if not re.search(r'\b%s\b' % opt, body)]
+    assert not dead, 'options not wired to any sub-block: %s' % dead
+
+
+def test_low_block_inventory():
+    """The 13 UG579 sub-blocks (ARCHITECTURE.md §3.1) exist one module
+    per file under blocks/, all instantiated by the composition."""
+    assert len(LOW_BLOCKS) == 13
+    on_disk = sorted(f for f in os.listdir(BLOCKS_DIR)
+                     if f.endswith('.v'))
+    assert on_disk == sorted(b + '.v' for b in LOW_BLOCKS), on_disk
+    low = _low_source()
+    for block in LOW_BLOCKS:
+        with open(os.path.join(BLOCKS_DIR, block + '.v')) as f:
+            src = f.read()
+        assert 'module %s' % block in src, block
+        assert 'SPDX-License-Identifier: Apache-2.0' in src, block
+        assert re.search(r'\bu_%s\b' % block, low), \
+            'sub-block %s not instantiated' % block
+
+
+# ---------------------------------------------------------------------------
+# (f) rung-2/3-style equivalence: dsp48e2_low vs the golden-proven
+#     dsp48e2_func (skipif-guarded, same IVERILog convention as (c))
+# ---------------------------------------------------------------------------
+
+def _run_equiv_runner(arg=None):
+    iverilog = _find_iverilog()
+    if iverilog is None:
+        pytest.skip('equivalence needs iverilog (IVERILog/'
+                    'ICARUS_BIN/PATH); iverilog=%r' % iverilog)
+    work = tempfile.mkdtemp(prefix='dsp48equiv_')
+    env = dict(os.environ, IVERILog=iverilog, EQUIV_WORK=work)
+    cmd = ['bash', EQUIV_RUNNER] + ([arg] if arg else [])
+    proc = subprocess.run(cmd, env=env, capture_output=True,
+                          text=True, timeout=1800)
+    out = proc.stdout + proc.stderr
+    if proc.returncode == 2:
+        pytest.skip('runner reported tooling gap: %s'
+                    % out.strip().splitlines()[-1:])
+    assert proc.returncode == 0, out[-4000:]
+    m = re.search(r'low-equiv: (\d+) pass, (\d+) fail', proc.stdout)
+    assert m, out[-4000:]
+    # per-case markers live in the work logs (positive cases print
+    # LOW_EQUIV_PASS; guard cases pass via the low legality gate)
+    npass = sum(1 for f in os.listdir(work)
+                if f.startswith('log_')
+                and ('LOW_EQUIV_PASS' in open(os.path.join(work, f)
+                                              ).read()
+                     or 'dsp48e2_low:' in open(os.path.join(work, f)
+                                               ).read()))
+    return int(m.group(1)), int(m.group(2)), npass
+
+
+def test_low_func_equivalence():
+    """Rung 2/3-style: the low model matches the golden-proven
+    functional model over the 28-case battery (26 positive + 2
+    legality-guard), 4-state equality on all 12 outputs every cycle."""
+    npass, nfail, markers = _run_equiv_runner()
+    assert nfail == 0
+    assert npass == 28, npass
+    assert markers == npass, \
+        'LOW_EQUIV_PASS/gate markers (%d) != summary (%d)' \
+        % (markers, npass)
+
+
+def test_low_func_equivalence_matrix():
+    """The 64-config bounded legal cross-product matrix (AREG x
+    ACASCREG x BREG x BCASCREG legal pairs x USE_SIMD x USE_MULT)."""
+    npass, nfail, _markers = _run_equiv_runner('matrix')
+    assert nfail == 0
+    assert npass == 64, npass

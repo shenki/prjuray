@@ -6,8 +6,11 @@ Stage-1 scope: the family->feature tables (REAL data, extracted from the
 corpora build/designs/xcku3p/dsp2/{s1,s2,s4} design.tcl property dicts +
 design.features.gz cfg lines — see CONFIG_SURFACE.md §1 of the feasibility
 study) plus the legality predicate the golden-diff matrix and the repo
-tests share.  The emission / reverse-map functions are Stage 3
-(fused with the Stage-2 parity tests) and stay stubbed here.
+tests share.  Stage 2 adds the low-model option-surface inventory
+(LOW_OPTIONS / option_name — the contract dsp48e2_low.v and the
+option-visibility tests pin against).  The emission / reverse-map
+functions are Stage 3 (fused with the Stage-2 parity tests) and stay
+stubbed here.
 
 Precedent: nextpnr-xilinx/openXC7 fasm.cc write_dsp_cell (ISC) — a
 total, tested params->features function.  Differences: our vocabulary is
@@ -312,6 +315,53 @@ TABLE_DB_GAPS = frozenset({
     "DSP_PREADD_DATA.din13_VCC",
     "DSP_PREADD_DATA.din23_VCC",
 })
+
+# --- Stage 2: low-model option surface (contract Stage 3 consumes) -----
+# One option per DB feature, named <FAMILY>_<FEATURE> in the canonical
+# raw-name form (ARCHITECTURE.md §3.3 — even where the prefix is
+# redundant, e.g. RSTA_RSTA_LEVEL).  Five features the DB names under
+# TWO families collapse to a single option each: the first PARAM_FAMILY
+# spelling wins, and Stage-3 emission duplicates the FASM line for the
+# second spelling from the one option (the DB names the same frame
+# position under both families — one bit, two names).
+OPTION_ALIASES = {
+    ("DSP_M_DATA", "MREG"): ("DSP_ALU", "MREG"),
+    ("DSP_PREADD_DATA", "USE_MULT"): ("DSP_MULTIPLIER", "USE_MULT"),
+    ("DSP_PREADD_DATA", "AMULTSEL"): ("DSP_MULTIPLIER", "AMULTSEL"),
+    ("DSP_PREADD_DATA", "BMULTSEL"): ("DSP_MULTIPLIER", "BMULTSEL"),
+    ("DSP_ALU", "IS_CLK_INVERTED"): ("CLK", "IS_CLK_INVERTED"),
+}
+
+
+def option_name(family, feature):
+    """Low-model option name for one DB (family, feature) pair, with
+    the five dual-family spellings alias-resolved to their canonical
+    option.  cfg-dump families resolve through CFG_TO_DB_FAMILY first
+    (the DB attribution is the contract, not the cfg grouping)."""
+    fam, feat = OPTION_ALIASES.get((family, feature), (family, feature))
+    return "%s_%s" % (fam, feat)
+
+
+# The complete option surface of models/dsp48e2/dsp48e2_low.v: every
+# FAMILIES entry minus the five alias spellings (118 options).
+# Placement-derived features are options too, in two classes:
+#   - per-bit constant ties (din{0..26}_{VCC,GND}, cinsel{0,1,2}_{VCC,
+#     GND}; domain TRUE/FALSE): ACTIVE configuration — a tied bit drives
+#     its pin regardless of the routed value (fasm.cc write_const_pins
+#     precedent); default FALSE = untied.
+#   - reset/carry-in LEVEL observations (domain 0/1): INERT — they
+#     re-name the pin inversion IS_*_INVERTED already captures (two
+#     spellings of one physical inverter-BEL), so a second datapath
+#     effect would double-count; exposed with the DB domain, no effect
+#     when set (flagged in REPORT.md for the rung-6 audit).
+# EN_SCAN is exposed-but-inert (DB_UNNAMED_PAIRS: always NO_SCAN in the
+# corpora — a generator gap, not a DB gap).
+LOW_OPTIONS = {}
+for _fam, _table in FAMILIES.items():
+    for _feat in _table:
+        if (_fam, _feat) in OPTION_ALIASES:
+            continue
+        LOW_OPTIONS[option_name(_fam, _feat)] = (_fam, _feat)
 
 
 def params_to_features(site, params):
