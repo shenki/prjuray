@@ -17,3 +17,11 @@ to develop a free and open Verilog to bitstream toolchain for these devices.
    :maxdepth: 2
    :caption: Xilinx US and US+ Architectures
 
+.. toctree::
+   :maxdepth: 2
+   :caption: Bitstream Format
+
+   format/bitstream_container
+   format/frames
+   format/crc
+
