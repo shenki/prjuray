@@ -131,7 +131,14 @@ check-license:
 # Targets related to Project X-Ray databases
 # ------------------------
 
-DATABASES=zynqusp kintexus
+# kintexus dropped from DATABASES: settings/kintexus.sh (and
+# kintex_us_035.sh) exist only in the unmerged f4pga/prjuray#28, so
+# "make db-kintexus" could only ever fail on the missing settings file
+# (upstream master carries the same dangling target).  The generic/
+# flow replaces this legacy database path; a Kintex US die onboards
+# through build/meta + run_designs.py (generic/README.md "Adding a
+# die") -- xcku025 is already a registry die.
+DATABASES=zynqusp
 
 define database
 
