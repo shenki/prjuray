@@ -25,3 +25,29 @@ to develop a free and open Verilog to bitstream toolchain for these devices.
    format/frames
    format/crc
 
+.. toctree::
+   :maxdepth: 2
+   :caption: Configuration Registers
+
+   registers/index
+   registers/crc
+   registers/far
+   registers/fdri
+   registers/fdro
+   registers/cmd
+   registers/ctl0
+   registers/mask
+   registers/stat
+   registers/lout
+   registers/cor0
+   registers/mfwr
+   registers/cbc
+   registers/idcode
+   registers/axss
+   registers/cor1
+   registers/wbstar
+   registers/timer
+   registers/bootsts
+   registers/ctl1
+   registers/bspi
+
