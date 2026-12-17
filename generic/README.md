@@ -21,6 +21,7 @@ the bitstream.
 | Frame column alignment (all dies of an arch) | `python/colalign.py` | `<dir>/<arch>/<die>/colmap.json`, `<dir>/<arch>/model.json` |
 | Tile grid | `python/tilegrid.py --evidence ... --colmap ...` | `build/db/<arch>/<die>/tilegrid.json` |
 | Bit database | `python/mkdb.py` | `build/db/<arch>/segbits_<tiletype>.db`, `defaults_<tiletype>.db` |
+| Tile connectivity | `tcl/dump_connectivity.tcl`, run by `dump_connectivity.sh`, `python/export_connectivity.py` | `build/meta/connectivity/<die>.txt`, `build/db/<arch>/connectivity/` |
 | Checking / decoding | `python/check.py` | undocumented bit report, FASM |
 | Tile grid A/B test | `tg_eval.sh <variant> <die> <tilegrid.json>` (single die DBs, `check.py`, `python/check_cmp.py`) | `build/tilegrid_exp/dbeval/{inst,<variant>}_<die>/` |
 | Bit encoding analysis | `python/explain_bit.py`, `python/bit_xtab.py` (features x bit values table) | stdout |
@@ -324,6 +325,113 @@ give identical tile and site timing on the three test dies; the only speed
 model changes are four ICAP clock minimum pulse width models on xazu1eg
 (2.275 -> 1.75 ns).  Only test data exists so far (no full run).
 
+## Connectivity
+
+The tile connectivity of an architecture: per tile type the wire / PIP
+graph (with Vivado's PIP attributes and the src / dst wires from the
+object model), the site-pin -> wire mapping (the site/fabric join) and
+the inter-tile connectivity from Vivado's nodes, exported in the
+prjxray-db schema that the nextpnr-xilinx chipdb generators and the
+f4pga VPR flow read.
+
+`tcl/dump_connectivity.tcl` dumps, per tile type, up to `max-instances`
+sampled tiles (deterministic: the first tile of the type, then evenly
+spaced ones): wires, tile PIPs (`IS_DIRECTIONAL`, `IS_PSEUDO`,
+`CAN_INVERT`, `IS_FIXED_INVERSION`, the raw `IS_BUFFERED_2_0/2_1` and
+speed index, src / dst via `get_wires -uphill/-downhill`), sites and
+site pins (with node membership), site PIPs and package pins (the Stage
+3/4 hooks) as one TSV per die, `build/meta/connectivity/<die>.txt`.
+`dump_pips.tcl` and its consumers (`features.py`, `coverage.py`) are
+untouched -- the new dump is additive.
+
+On a Vivado machine, one die at a time under the memory cap (the
+`dump_bonded.sh` pattern, 12 GiB):
+
+```
+generic/dump_connectivity.sh [--regex '^(INT|CLE|RCLK|BRAM|DSP)']
+    [--instances N] [--arch ARCH] [--raw-dir DIR] [--package-pins]
+    [--no-export] <die>...
+```
+
+`--regex` is a Tcl regexp matched against the tile TYPE (the same
+syntax as the exporter's `--types`), `--instances` the per-type sample
+count, `--package-pins` the Stage 4 hook records.  A die counts as
+dumped only when the Vivado run exits 0 and leaves a non-empty output
+(a crashed dump keeps its `.tmp` for post-mortem).
+
+Before the pilot dump, confirm with Vivado that `get_nodes` works
+without a netlist (spec Q2 -- every earlier dump that used `get_nodes`
+ran inside a PinPlanning project; the fallback is that setup):
+
+```
+printf 'create_project -in_memory -part xcku3p-sfvc784-1-e\n\
+link_design -part xcku3p-sfvc784-1-e\n\
+puts [llength [get_nodes]]\n' > /tmp/probe.tcl
+vivado -mode batch -nojournal -log /tmp/probe.log -source /tmp/probe.tcl
+```
+
+It reads the part from `build/meta/tiles/<die>.tsv`, runs the TCL under
+`vrun.sh conn-<die> 12G`, and exports the dumped dies together with
+`python/export_connectivity.py` (unless `--no-export`).  The exporter
+is Vivado-free and rerunnable; it reduces the instances of each type to
+one prototype (superset of wires / PIPs / site pins, PIP flags asserted
+equal), writes `build/db/<arch>/connectivity/tile_type_<TYPE>.json`,
+`tileconn.json` (arch level, plus a per-die copy in `<die>/`) and a
+consistency report `build/logs/connectivity_<arch>.md`, and caches per
+type in `.digests` (mkdb task reuse).  Options: `--types <regex>`
+filters the types, `--node-map <int_nodes_<arch>.txt>` cross-checks the
+exported tileconn against the flow's trusted INT node map (pilot gate
+G1-6 as a one-command check: matched / missing / unexpected entries),
+`--tilegrid-adapter` also writes the per-die
+nextpnr-shape `<die>/tilegrid_nextpnr.json` (Vivado grid coordinates and
+site lists from the tiles TSV; the bit-range `tilegrid.json` is left
+untouched), `--timing` annotates wires / PIPs with the speed model
+values of the timing dump (off by default: consumers treat absent
+timing as 0).
+
+Known gaps, by design:
+
+* `is_pass_transistor` is omitted from the PIP records until the
+  mapping from Vivado's `IS_BUFFERED_2_0/2_1` to prjxray's
+  `is_pass_transistor` is resolved empirically against prjxray-db (the
+  raw properties are in the TSV); consumers then default to "buffered".
+* tileconn entries need both tiles of a node in the dumped set, so a
+  full connectivity (G1-3/G1-4 below) needs `--instances` high enough
+  or a whole-die dump; the report counts the skipped nodes / pairs.
+  Node pairs are emitted at any grid distance -- long hops are real
+  connections (441 of the 748 prjxray-db artix7 tileconn entries are
+  long-hop, and ~75% of the INT node map); only the weird / GND / VCC
+  node classes and same-tile pairs are excluded (as in prjxray-db).
+* Neither nextpnr generator builds an UltraScale+ chipdb from a
+  prjxray-db tree today (7-series device regexes and SING dealiasing);
+  the export is still the documented downstream format, but a US+
+  chipdb needs downstream patches.
+
+Pilot gates (Vivado 2025.2 machine, before publishing):
+
+* **G1 single-die bring-up** (xcku3p): the report's NUM_ARCS comparison
+  (per-type pip and wire counts against `build/meta/types/<die>.txt`,
+  any mismatch is an extraction bug), type invariance (re-dump with
+  `--instances 8` for the fabric types, superset must equal the
+  single-instance dump), SLR check (per-die connectivity of SLR-0 vs
+  SLR-1 instances -> arch-level vs per-die tileconn), known-pip spot
+  checks (`LOGIC_OUTS`, carry chain, site-pin joins), the
+  `generic/data/int_nodes_UltraScale.txt` cross-check on xcku025
+  (`export_connectivity.py --node-map ...` prints matched / missing /
+  unexpected entries -- but it needs near-full INT density, far more
+  than `--instances 8`: the map's node pairs reach 19 rows apart and
+  xcku025 has 11,880 INT tiles, so plan a whole-die or high-instance
+  INT dump rather than burning a Vivado session on the G1-3 sampling),
+  and the segbits join report (at least 95% of non-pseudo PIPs joined
+  for types with a `segbits_*.db`).
+* **G2 Series7 cross-check** (validates the exporter itself, not
+  published): run the same TCL + exporter on a Series7 die and compare
+  against a prjxray-db checkout with
+  `python/xcheck_prjxray.py --connectivity` (per-type pip / wire
+  counts, per-PIP `is_directional` / `is_pseudo` / `can_invert` diffs,
+  tileconn pair diffs); the same run fits the `IS_BUFFERED_*` ->
+  `is_pass_transistor` mapping above.
+
 ## Configuration registers and bitstream options
 
 Outside the configuration frames a bitstream is a sequence of type 1/2
@@ -370,4 +478,8 @@ feature correspondences (`INT_L.EE2BEG0.LOGIC_OUTS_L0` =
 `UltraScale`) and `--prjxray-db` pointing at a prjuray-db checkout
 (`https://github.com/SymbiFlow/prjuray-db`, devices named by part, e.g.
 `zynqusp/xczu3eg-sfvc784-1-e` = our die `xazu2eg`) the tile grids are
-compared the same way (tile grid only).
+compared the same way (tile grid only).  `--connectivity [DIR]` adds a
+"Tile connectivity" section comparing the connectivity export (see
+above, `DIR` default `<db>/connectivity`) against the prjxray-db
+checkouts: per-type pip / wire counts, per-pip flag diffs and tileconn
+pair diffs -- the G2 validation gate.

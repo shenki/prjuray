@@ -570,6 +570,125 @@ def checkout_rev(path):
     return None
 
 
+# ---------------------------------------------------------------------------
+# Tile connectivity (--connectivity): our connectivity export (generic/
+# python/export_connectivity.py) against a prjxray-db checkout.
+
+
+def load_ours_conn(conn_dir):
+    """{tile type: tile_type JSON} of our connectivity export."""
+    out = {}
+    for path in sorted(glob.glob(os.path.join(
+            conn_dir, 'tile_type_*.json'))):
+        tt = os.path.basename(path)[len('tile_type_'):-len('.json')]
+        with open(path) as f:
+            out[tt] = json.load(f)
+    return out
+
+
+def conn_keyset(path):
+    """tileconn.json -> {(tile_types, grid_deltas): wire pair set}."""
+    with open(path) as f:
+        d = {}
+        for e in json.load(f):
+            k = (tuple(e['tile_types']), tuple(e['grid_deltas']))
+            d[k] = set(map(tuple, e['wire_pairs']))
+    return d
+
+
+def conn_family_section(ours, conn_dir, pxdb, fam, dev, die):
+    """One "### <device>" section: per shared tile type the pip / wire
+    counts, the per-pip is_directional / is_pseudo / can_invert diffs and
+    the tileconn wire-pair diffs against the prjxray-db family."""
+    out = []
+    w = out.append
+    pxdir = os.path.join(pxdb, fam)
+    pxtypes = {}
+    for path in sorted(glob.glob(os.path.join(
+            pxdir, 'tile_type_*.json'))):
+        tt = os.path.basename(path)[len('tile_type_'):-len('.json')]
+        pxtypes[tt] = path
+    if not pxtypes:
+        return out
+    w(f'### {dev} (our die `{die}`)\n')
+    shared = sorted(set(ours) & set(pxtypes))
+    w(f'Tile types: ours {len(ours)}, prjxray {len(pxtypes)}, shared '
+      f'{len(shared)} (we dump sampled tiles, prjxray-db the whole '
+      f'part).\n')
+    w('| tile type | our pips | px pips | our wires | px wires '
+      '| flag diffs | pips only (ours / px) |')
+    w('| --- | --- | --- | --- | --- | --- | --- |')
+    for tt in shared:
+        with open(pxtypes[tt]) as f:
+            px = json.load(f)
+        o = ours[tt]
+        both = set(o['pips']) & set(px['pips'])
+        pdiff = []
+        for n in sorted(both):
+            a, b = o['pips'][n], px['pips'][n]
+            for k in ('is_directional', 'is_pseudo', 'can_invert'):
+                if str(a.get(k)) != str(b.get(k)):
+                    pdiff.append((n, k, a.get(k), b.get(k)))
+        ex = ', '.join(f'`{n}` {k} {x!r} vs {y!r}'
+                       for n, k, x, y in pdiff[:3])
+        w(f'| {tt} | {len(o["pips"])} | {len(px["pips"])} | '
+          f'{len(o["wires"])} | {len(px["wires"])} | {len(pdiff)}'
+          + (f' ({ex})' if pdiff else '')
+          + f' | {len(set(o["pips"]) - set(px["pips"]))} / '
+          f'{len(set(px["pips"]) - set(o["pips"]))} |')
+    w('')
+    only_px = sorted(set(pxtypes) - set(ours))
+    only_ours = sorted(set(ours) - set(pxtypes))
+    if only_ours:
+        w('Tile types only in our export: ' + ', '.join(only_ours) + '\n')
+    if only_px:
+        w('Tile types only in prjxray-db: ' + ', '.join(only_px[:24])
+          + (f' (+{len(only_px) - 24} more)'
+             if len(only_px) > 24 else '') + '\n')
+    pxtc = os.path.join(pxdir, dev, 'tileconn.json')
+    ourtc = os.path.join(conn_dir, 'tileconn.json')
+    if os.path.exists(pxtc) and os.path.exists(ourtc):
+        a = conn_keyset(ourtc)
+        b = conn_keyset(pxtc)
+        sharedk = sorted(set(a) & set(b))
+        pdiff = [(k, sorted(a[k] - b[k]), sorted(b[k] - a[k]))
+                 for k in sharedk if a[k] != b[k]]
+        w(f'tileconn: entries ours {len(a)}, prjxray {len(b)}, shared '
+          f'{len(sharedk)}; {len(pdiff)} shared entries with different '
+          f'wire pairs.\n')
+        for k, onlya, onlyb in pdiff[:6]:
+            w(f'* {k[0]} {list(k[1])}: ours only '
+              + ', '.join(f'{x}/{y}' for x, y in onlya[:4])
+              + (' ...' if len(onlya) > 4 else '') + '; prjxray only '
+              + ', '.join(f'{x}/{y}' for x, y in onlyb[:4])
+              + (' ...' if len(onlyb) > 4 else ''))
+        w('')
+    return out
+
+
+def report_connectivity(conn_dir, pxdb, devices):
+    """The --connectivity section: our connectivity export vs a
+    prjxray-db checkout, per device."""
+    out = ['## Tile connectivity\n']
+    w = out.append
+    w('Our `tile_type_*.json` against the prjxray-db checkout: pip / '
+      'wire counts, per-pip `is_directional` / `is_pseudo` / '
+      '`can_invert` diffs and tileconn wire-pair diffs.  We dump '
+      'sampled tiles of each type and prjxray-db dumps the whole part, '
+      'so one-sided counts and prjxray-only tileconn pairs are '
+      'expected.\n')
+    ours = load_ours_conn(conn_dir)
+    if not ours:
+        w(f'No tile_type_*.json in `{conn_dir}` (run '
+          'generic/dump_connectivity.sh + export_connectivity.py '
+          'first).\n')
+        return out
+    for fam, dev, die, _ in devices:
+        out.extend(conn_family_section(ours, conn_dir, pxdb, fam, dev,
+                                       die))
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('--prjxray-db', required=True)
@@ -583,6 +702,11 @@ def main():
                     '(prjuray-db, implies --tilegrid-only)')
     ap.add_argument('--tilegrid-only', action='store_true',
                     help='compare the tile grids only (no bits)')
+    ap.add_argument('--connectivity', nargs='?', const='', default=None,
+                    metavar='DIR',
+                    help='add a tile connectivity comparison section '
+                         '(DIR: our connectivity export, default '
+                         '<db>/connectivity)')
     args = ap.parse_args()
     os.environ['URAY_BUILD'] = args.build
     sys.path.insert(0, HERE)
@@ -702,10 +826,22 @@ def main():
               f'{", ".join(sorted(dies_bad[(tt, b)]))} |')
         w('')
 
+    # Tile connectivity (--connectivity): our export vs prjxray-db.
+    conn_lines = []
+    if args.connectivity is not None:
+        conn_dir = args.connectivity or os.path.join(dbdir,
+                                                     'connectivity')
+        if os.path.isdir(conn_dir):
+            conn_lines = report_connectivity(conn_dir, args.prjxray_db,
+                                             devices)
+        else:
+            print(f'no connectivity export {conn_dir}', file=sys.stderr)
+
     if args.tilegrid_only:
         w('## Tile grid details\n')
         for sec in tg_sections:
             out.extend(sec)
+        out.extend(conn_lines)
         os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
         with open(args.out, 'w') as f:
             f.write('\n'.join(out) + '\n')
@@ -795,6 +931,7 @@ def main():
     w('## Tile grid details\n')
     for sec in tg_sections:
         out.extend(sec)
+    out.extend(conn_lines)
     w('## Bit details\n')
     for sec in bit_sections:
         out.extend(sec)

@@ -45,6 +45,16 @@ registers.db / registers.txt
 tilegrid.json / colmap.json
     Per-die tile grid and frame-column map (see :doc:`/methodology/tile_grid`).
 
+tile_type_&lt;type&gt;.json / tileconn.json
+    Tile connectivity, produced by :source:`generic/python/export_connectivity.py`
+    from :source:`generic/tcl/dump_connectivity.tcl` dumps (run on a Vivado
+    machine by :source:`generic/dump_connectivity.sh`): per tile type the wire /
+    PIP graph and the site-pin to wire mapping, plus the inter-tile
+    connectivity, in the prjxray-db schema read by the nextpnr-xilinx chipdb
+    generators.  Published next to the segbits database (per-die copies in
+    the die directories, together with a nextpnr-shape
+    ``tilegrid_nextpnr.json`` adapter).
+
 Documentation model
 ===================
 

@@ -34,6 +34,26 @@ for d in "$db"/*/; do
     mkdir -p "$out/$die"
     cp -p "$d/tilegrid.json" "$d/colmap.json" "$out/$die/"
 done
+# Tile connectivity (generic/dump_connectivity.sh + export_connectivity.py):
+# arch-level tile_type_*.json / tileconn.json, per-die tileconn and the
+# nextpnr-shape tilegrid adapter.  Absent when the connectivity export has
+# not been run for this architecture.
+conn=$db/connectivity
+if [ -d "$conn" ]; then
+    find "$conn" -maxdepth 1 -name 'tile_type_*.json' \
+        -exec cp -p {} "$out/" \;
+    if [ -f "$conn/tileconn.json" ]; then
+        cp -p "$conn/tileconn.json" "$out/"
+    fi
+    for d in "$conn"/*/; do
+        [ -d "$d" ] || continue
+        die=$(basename "$d")
+        mkdir -p "$out/$die"
+        find "$d" -maxdepth 1 -type f \
+            \( -name 'tileconn.json' -o -name 'tilegrid_nextpnr.json' \) \
+            -exec cp -p {} "$out/$die/" \;
+    done
+fi
 
 cp "$top/generic/export/CC0-1.0.txt" "$out/COPYING"
 
@@ -63,6 +83,21 @@ for die in dies:
     rows.append(f'| {die} | {", ".join(devices.get(die, [die]))} | '
                 f'{len(undoc)} | {med} | {unowned} |')
 nseg = len([f for f in os.listdir(out) if f.startswith('segbits_')])
+nconn = len([f for f in os.listdir(out) if f.startswith('tile_type_')])
+connrows = ''
+if nconn:
+    connrows = (
+        '| `tile_type_<tiletype>.json` ({nconn} files) | per tile type: '
+        'wires, tile PIPs (src / dst wire, direction, pseudo, invert) and '
+        'the site-pin to wire mapping, in the prjxray-db schema '
+        '(tile connectivity) |\n'
+        '| `tileconn.json` | inter-tile connectivity: the wires of '
+        'grid-adjacent tiles that share an electrical node '
+        '(prjxray-db schema) |\n'
+        '| `<die>/tilegrid_nextpnr.json` | per die: the tile grid in the '
+        'nextpnr tilegrid shape (Vivado grid coordinates, site lists), '
+        'next to the bit-range `tilegrid.json` |\n'
+    ).format(nconn=nconn)
 readme = f"""# prjuray-db-{arch.lower()}: {arch} bit database
 
 Bitstream documentation database for the AMD (Xilinx) {arch} dies available
@@ -85,6 +120,7 @@ send reports and changes to the Project U-Ray repository.
 | `registers.db`, `registers.txt` | configuration register settings (`BITSTREAM.*` properties) |
 | `<die>/tilegrid.json` | per die: every tile with its type, grid position and bit ranges (frame base address, frame count, bit offset and bit count within the frames) |
 | `<die>/colmap.json` | per die: grid column to frame column map |
+""" + connrows + """
 
 Tile types found only at the bottom and top edge of a clock region row, which
 have a different layout at each edge, split into two types: the top instances

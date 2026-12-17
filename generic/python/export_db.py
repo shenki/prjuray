@@ -47,6 +47,21 @@ def main():
                     'registers.txt'):
             for f in glob.glob(os.path.join(d, pat)):
                 shutil.copy(f, dst)
+        # Tile connectivity (export_connectivity.py): arch-level
+        # tile_type_*.json / tileconn.json and the per-die tileconn and
+        # nextpnr-shape tilegrid adapter.
+        conn = os.path.join(d, 'connectivity')
+        if os.path.isdir(conn):
+            for pat in ('tile_type_*.json', 'tileconn.json'):
+                for f in glob.glob(os.path.join(conn, pat)):
+                    shutil.copy(f, dst)
+            for die in sorted(os.listdir(conn)):
+                sub = os.path.join(conn, die)
+                dst_die = os.path.join(dst, die)
+                if not os.path.isdir(sub) or not os.path.isdir(dst_die):
+                    continue
+                for f in glob.glob(os.path.join(sub, '*.json')):
+                    shutil.copy(f, dst_die)
     with open(os.path.join(args.out, 'devices.json'), 'w') as f:
         json.dump(devices, f, indent=1, sort_keys=True)
     shutil.copy(os.path.join(dieslib.URAY_DIR, 'generic', 'README.md'),
