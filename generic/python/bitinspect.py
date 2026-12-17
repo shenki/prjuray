@@ -62,7 +62,7 @@ def arch_of_part(part):
     """Architecture of a Vivado part name, or None if unknown.
 
     Matches the device token (the part name before the first '-', e.g.
-    ``xcku3p`` from ``xcku3p-sfvc784-1-e``).
+    ``xcku3p`` from ``xcku3p-sfvb784-1-e``).
     """
     p = part.lower().split('-')[0].split('_')[0]
     for pat, arch in _PART_PATTERNS:

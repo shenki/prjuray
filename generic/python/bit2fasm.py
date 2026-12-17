@@ -169,7 +169,7 @@ class PublishedCollector:
 
 def part_of_bit(path):
     """The part name of a .bit header (TLV 'b', e.g.
-    'xcku3p-sfvc784-1-e'); None when the header does not yield one
+    'xcku3p-sfvb784-1-e'); None when the header does not yield one
     (pass --die / --arch then).  Heuristic, not a TLV-chain parse: a
     part-shaped scan of the first 4 KiB (a 'b' tag with a plausible
     length, a '-' and a digit in the value, letters/digits/``_./-``

@@ -368,8 +368,8 @@ without a netlist (spec Q2 -- every earlier dump that used `get_nodes`
 ran inside a PinPlanning project; the fallback is that setup):
 
 ```
-printf 'create_project -in_memory -part xcku3p-sfvc784-1-e\n\
-link_design -part xcku3p-sfvc784-1-e\n\
+printf 'create_project -in_memory -part xcku3p-sfvb784-1-e\n\
+link_design -part xcku3p-sfvb784-1-e\n\
 puts [llength [get_nodes]]\n' > /tmp/probe.tcl
 vivado -mode batch -nojournal -log /tmp/probe.log -source /tmp/probe.tcl
 ```
@@ -469,8 +469,8 @@ mode (Stage 2's `get_nodes` probe pattern -- the query is proven in
 `dump_features.tcl` / `fuzzers/007-timing`, but not on a US+ part):
 
 ```
-printf 'create_project -in_memory -part xcku3p-sfvc784-1-e\n\
-link_design -part xcku3p-sfvc784-1-e\n\
+printf 'create_project -in_memory -part xcku3p-sfvb784-1-e\n\
+link_design -part xcku3p-sfvb784-1-e\n\
 set s [lindex [get_sites] 0]\n\
 set b [lindex [get_bels -quiet -include_routing_bels -of_objects $s] 0]\n\
 puts "bel $b pins: [llength [get_bel_pins -quiet -of_objects $b]]"\n' \
@@ -672,8 +672,8 @@ unknown of this stage, spec Q3):
 
 ```
 cat > /tmp/probe_pp.tcl <<'EOF'
-create_project -in_memory -part xcku3p-sfvc784-1-e
-link_design -part xcku3p-sfvc784-1-e
+create_project -in_memory -part xcku3p-sfvb784-1-e
+link_design -part xcku3p-sfvb784-1-e
 set pins [get_package_pins]
 puts "total [llength $pins]"
 foreach p $pins {
