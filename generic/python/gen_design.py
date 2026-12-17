@@ -287,12 +287,21 @@ class Design:
         gx, gy = self.loc_of(site)
         self.sources.append((pin, gx, gy))
 
-    def add_sink(self, pin, site, kind='data', hard=False):
+    def add_sink(self, pin, site, kind='data', hard=False, force=False):
         """pin may be a list of pins that must share a single driver.
         kind: 'data', 'clock', 'const' (tied to 0 or 1) or 'const0'.
-        hard: pin of a hard block (not tied to constants)."""
+        hard: pin of a hard block (not tied to constants).
+        force: emit() never leaves the pin unconnected -- the hard-pin
+        float leak (r < 0.16 or no sources at all) ties it instead.
+        Recipes that must drive every non-cascade pin of a macro set
+        it: a floating one leaves a net of the macro the router cannot
+        resolve (DRC RTSTAT-4 kills write_bitstream)."""
         gx, gy = self.loc_of(site)
-        self.sinks.append((pin, gx, gy, kind if not hard else kind + '_hard'))
+        if hard:
+            kind += '_hard'
+        if force:
+            kind += '_force'
+        self.sinks.append((pin, gx, gy, kind))
 
     def connect(self, driver, sinks):
         self.fixed_nets.append((driver, list(sinks)))
@@ -338,8 +347,12 @@ class Design:
         ioclocks = rng.sample(clocks, min(4, len(clocks)))
         for pin, gx, gy, kind in self.sinks:
             pins = pin if isinstance(pin, list) else [pin]
+            force = kind.endswith('_force')
+            if force:
+                kind = kind[:-len('_force')]
             hard = kind.endswith('_hard')
-            kind = kind.replace('_hard', '')
+            if hard:
+                kind = kind[:-len('_hard')]
             if kind == 'gclock' and (self.gclocks or clocks):
                 drive[rng.choice(self.gclocks or clocks)].extend(pins)
                 continue
@@ -361,6 +374,18 @@ class Design:
                 # Pins constants cannot reach: always a fabric driver.
                 r = 1.0
             if hard and (r < 0.16 or not allsrc):
+                if force:
+                    # A forced pin is never left unconnected: a floating
+                    # non-cascade macro pin leaves a net of the macro
+                    # the router cannot resolve (DRC RTSTAT-4, whose
+                    # severity Vivado refuses to lower), so it takes the
+                    # constant branch below instead (the same thresholds
+                    # as the soft-pin path).
+                    if r < 0.08 or not allsrc:
+                        const0.extend(pins)
+                    else:
+                        const1.extend(pins)
+                    continue
                 # Hard block inputs are left unconnected rather than tied:
                 # many cannot be reached from the constant tie-offs.
                 continue
@@ -1105,17 +1130,54 @@ def recipe_hard(d, site, ref, pconn=0.6):
 
 
 def recipe_dsp48e2(d, site, ref):
-    """DSP48E2 with legal, deliberately swept parameters.
+    """DSP48E2 with legal, deliberately swept parameters; every
+    non-cascade input pin driven.
 
     Constrained groups are drawn uniformly over their legal sets so
     every value reaches the bitstream across designs (the structured
     sweep also keeps the fixup from mattering here): (USE_SIMD,
     USE_MULT) over the 5 legal pairs and (A|B)REG / (A|B)CASCREG over
     {(0,0), (1,1), (2,1), (2,2)} (UG579 Table 3-3).  Everything else
-    is random via random_params (with _fix_dsp48e2).  Pins as in
-    recipe_hard for DSP48: CLK from a global clock, cascade pins
-    floating (dedicated column routes), 30% of the connected data pins
-    tied to DSP_VCC / DSP_GND, the rest with random fabric drivers.
+    is random via random_params (with _fix_dsp48e2).
+
+    Pin policy -- every non-cascade IN pin driven (the RTSTAT-4 fix):
+    a floating non-cascade macro pin leaves Vivado with a net of the
+    macro itself (parent = the DSP cell) that the router cannot
+    resolve: DRC RTSTAT-4 "No routable drivers" -- whose severity
+    Vivado refuses to lower -- kills write_bitstream.  Experiments on
+    single-DSP designs proved it exactly: 169 floating non-cascade IN
+    pins produced 168 RTSTAT-4 errors, while the same DSP with every
+    non-cascade IN tied (all-GND, or random GND/VCC) wrote a
+    bitstream cleanly.  The cascade inputs (CASCADE_PINS: ACIN / BCIN
+    / PCIN / CARRYCASCIN / MULTSIGNIN, 98 pins) float: in the same
+    experiments cascades contributed zero flagged nets (all 98
+    floating, bitgen OK -- prjxray floated them on 7-series too) and
+    they reach only the dedicated column routes, so tying them would
+    only add constant-net loads.  So: CLK comes from the clock
+    network, the cascades float (their outputs are not sourced into
+    fabric nets either, as always), and the remaining IN pins split
+    between random-0/1 constant ties and fabric drivers (the recipe
+    draws ~50/50; emit()'s hard-pin constant fallback re-ties the
+    ~16% of fabric draws below its threshold, so the emitted mix is
+    ~58/42 tie/fabric; the prjxray DSP fuzzer drove every control
+    pin const-heavy, 45% GND / 45% VCC / 10% LUT).  Every sink the
+    recipe adds is forced (add_sink force): emit() never floats it,
+    not even when the design has no sources left.
+
+    The repair loop is deliberately untouched: the RTSTAT-4 count
+    falls linearly per repair round (~30 DSPs removed per round until
+    the time budget gives up -- a linear drain, not an escalating
+    spiral; the small design of the 2026-12 xcku3p pilot merely
+    drained to zero DSPs within its budget), so repair can only
+    delete DSPs -- the generator is the correct layer.  nl_finish's
+    leaf-driver safety net (nl_fix_dsp_float, "dspfloat N" in
+    nl.log, nonzero = generator bug) catches any regression here.
+    (Its tie path for built-state pins -- a macro-internal net moved
+    onto nl_const0 by connect_net -- is experimentally untested: it
+    fires only on a generator regression, and the dspfloat /
+    dspfloat-tie log lines keep any firing visible in every pilot
+    log.)
+
     DSP outputs are wide and heavy fanout, so they are sourced at 0.3
     (sparser than recipe_hard's 0.6) to keep the net count low.
 
@@ -1126,7 +1188,10 @@ def recipe_dsp48e2(d, site, ref):
     the pilot shows Vivado does NOT enforce the SIMD / MREG /
     OPMODEREG rules (combos illegal per the docs survive to the
     bitstream), consider relaxing those fixup rules to recover the
-    reachable bit combinations."""
+    reachable bit combinations.  (Legality DRCs like REQP-1700 /
+    REQP-1674 on the swept combos are downgraded to warnings by
+    nl_finish and are not bitgen blockers: they are coverage, not
+    errors -- do not narrow the sweep to silence them.)"""
     rng = d.rng
     if site in d.sites_used:
         return
@@ -1147,18 +1212,27 @@ def recipe_dsp48e2(d, site, ref):
     n = d.cell(ref, site, None, props)
     for dr, pin in pins_of(d.prims, ref):
         full = f'{n}/{pin}'
-        if CASCADE_PINS.search(pin):
+        if dr != 'IN':
+            if CASCADE_PINS.search(pin):
+                # Dedicated cascade outputs: not sourced into fabric
+                # nets (as always; the experiments verified floating
+                # cascades are harmless to the bitstream).
+                continue
+            if rng.random() < 0.3:
+                d.add_source(full, site)
+            continue
+        if pin == 'CLK':
+            # Clock network (forced: a floating non-cascade IN pin is
+            # exactly what the RTSTAT-4 experiments flagged).
+            d.add_sink(full, site, 'clock', hard=True, force=True)
+        elif CASCADE_PINS.search(pin):
             continue                      # dedicated cascades: floating
-        if dr == 'IN':
-            if pin == 'CLK':
-                d.add_sink(full, site, 'clock', hard=True)
-            elif rng.random() < 0.6:      # recipe_hard pconn for DSP48
-                if rng.random() < 0.3:
-                    d.tie(full, int(rng.random() < 0.7))
-                else:
-                    d.add_sink(full, site, 'data', hard=True)
-        elif rng.random() < 0.3:
-            d.add_source(full, site)
+        elif rng.random() < 0.5:
+            # Constant tie (the prjxray precedent: const-heavy pins).
+            d.tie(full, int(rng.random() < 0.5))
+        else:
+            # Fabric driver, forced: never floated at emit time.
+            d.add_sink(full, site, 'data', hard=True, force=True)
 
 
 def recipe_cmac(d, site, ref):
@@ -1969,7 +2043,7 @@ def recipe_pips(d, targets, n=300):
 
 
 def generate(die, prims, seed, out, density, hard=True, pips=None,
-             focus=None):
+             focus=None, max_focus_cells=None):
     rng = random.Random(seed)
     if density is None:
         density = rng.uniform(0.02, 0.35)
@@ -2072,6 +2146,13 @@ def generate(die, prims, seed, out, density, hard=True, pips=None,
                         used[st] += 1
                         continue
                     ref = rng.choice(refs[st])
+                    if focus and max_focus_cells is not None and \
+                            used[ref] >= max_focus_cells:
+                        # Runtime cap for focused designs (off by
+                        # default: the slow pilot designs spent most
+                        # of their time in the repair loop, not in
+                        # generation -- re-measure before capping).
+                        continue
                     recipe_hard(d, s, ref)
                     used[ref] += 1
         # I/O in most designs.
@@ -2124,6 +2205,11 @@ def main():
     ap.add_argument('--pips', default=None, help='target pip list')
     ap.add_argument('--focus', default=None,
                     help='regexp: only use hard site types matching it')
+    ap.add_argument('--max-focus-cells', type=int, default=None,
+                    help='with --focus: cap the cells generated per '
+                         'focused primitive kind (off by default: most '
+                         'of the slow pilot designs were repair-loop '
+                         'time, so re-measure before capping)')
     ap.add_argument('--region', type=float, default=None,
                     help='use only a random block of clock regions covering '
                     'about this fraction of the die')
@@ -2138,7 +2224,7 @@ def main():
             f.write(f'{cr}\n')
     prims = primlib.load(args.prims)
     generate(die, prims, args.seed, args.out, args.density, pips=args.pips,
-             focus=args.focus)
+             focus=args.focus, max_focus_cells=args.max_focus_cells)
 
 
 if __name__ == '__main__':

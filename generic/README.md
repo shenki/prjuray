@@ -37,9 +37,12 @@ the bitstream.
 Each design has random logic clusters, 1-4 random hard site types and
 (mostly) random I/O.  Primitives get random parameters; `nl_finish` places,
 routes and writes the bitstream, removing the cells named in errors or
-disconnecting unroutable nets until it succeeds.  Hard blocks whose random
-parameters or connections rarely survive this have their own recipes
-(`HARD_RECIPES` in `gen_design.py`):
+disconnecting unroutable nets until it succeeds (before placing, a
+leaf-driver safety net ties any non-cascade DSP48E2 input pin the
+generator floated -- the cascade pins float by design -- and logs
+`dspfloat N`: nonzero means a generator bug).  Hard blocks
+whose random parameters or connections rarely survive this have their own
+recipes (`HARD_RECIPES` in `gen_design.py`):
 
 * MMCM/PLL: legal counter settings (VCO/PFD ranges, duty/phase grid),
   clock input from a global buffer, feedback internal or through a BUFG,
@@ -56,6 +59,9 @@ parameters (e.g. SERDES widths) to legal combinations.
 `gen_design.py --focus <regexp>` limits a design to the hard site types
 matching the pattern (no random I/O), for quick recipe experiments, e.g.
 `run_designs.py --die xcku025 --tag t --seeds 1:4 -- --density 0.01 --focus '^(MMCM|PLL)'`.
+`--max-focus-cells N` caps the cells generated per focused primitive kind
+(off by default: most of the slow pilot designs were repair-loop time --
+re-measure before capping).
 
 ### Running designs
 

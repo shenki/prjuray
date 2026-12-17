@@ -11,8 +11,10 @@ the rule table (UG579 v1.11 Table 3-3 / UNISIM assertions for DSP48E2,
 UG479 Table 2-3 / UNISIM for DSP48E1) — it does not import the fixups,
 so the fixups cannot make it pass by construction.
 """
+import os
 import random
 import re
+import sys
 
 import gen_design
 import prims as primlib
@@ -460,12 +462,13 @@ def test_recipe_dsp48e2_emits_legal_design(tmp_path):
     site, props = _parse_cell(text, 'DSP48E2')
     assert site == 'DSP48E2_X0Y0'
     assert _legal_e2(props), props
-    # CLK is a hard clock sink (emit drives it from a global clock).
-    assert any(p == 'c1/CLK' and kind == 'clock_hard'
+    # CLK is a hard clock sink, forced (RTSTAT-4 fix: with no clock in
+    # the fixture emit ties it instead of floating it).
+    assert any(p == 'c1/CLK' and kind == 'clock_hard_force'
                for p, _, _, kind in d.sinks)
-    # DSP_VCC / DSP_GND tie-offs (the recipe_hard DSP48 policy): every
-    # tied pin appears on the emitted nl_const0 / nl_const1 line of its
-    # value, and both polarities occur (the tie-offs are 70/30 VCC/GND).
+    # Every tied pin appears on the emitted nl_const0 / nl_const1 line
+    # of its value, and both polarities occur (the ties are random
+    # 0/1: the prjxray const-heavy control-pin precedent).
     assert d.ties
     assert any(v for _, v in d.ties) and any(not v for _, v in d.ties)
     const = {}
@@ -475,7 +478,8 @@ def test_recipe_dsp48e2_emits_legal_design(tmp_path):
             const.setdefault(m.group(1), set()).update(m.group(2).split())
     for pin, v in d.ties:
         assert pin in const['nl_const1' if v else 'nl_const0'], (pin, v)
-    # Cascade pins never appear on any net.
+    # Cascade pins float (the experiments verified cascade floats
+    # contribute zero RTSTAT-4 nets): on no net and on no tie.
     pins = _net_pins(text)
     for p in pins:
         name = p.split('/', 1)[-1]
@@ -499,6 +503,156 @@ def test_recipe_dsp48e2_sweep(tmp_path):
     assert simd_mult == _SIMD_MULT
     assert reg_ab == _REG_PAIRS
     assert reg_b == _REG_PAIRS
+
+
+# ---------------------------------------------------------------------------
+# recipe_dsp48e2 pin policy (the RTSTAT-4 fix) and the emit force flag
+# ---------------------------------------------------------------------------
+
+def _pin_lines(text):
+    """(net_pins, const_pins) of an emitted design: the pins of the
+    nl_net lines (fabric drivers / clocks) and of the nl_conn
+    nl_const0/1 lines (constant ties)."""
+    net, const = set(), set()
+    for line in text.splitlines():
+        if line.startswith('nl_net '):
+            net.update(t.strip('{}') for t in line.split()[2:])
+        elif line.startswith('nl_conn nl_const'):
+            const.update(t.strip('{}') for t in line.split()[2:])
+    return net, const
+
+
+def test_recipe_dsp48e2_noncascade_in_pins_driven(tmp_path):
+    """Every NON-cascade DSP48E2 IN pin is driven (the RTSTAT-4 fix):
+    it appears in the emitted design as an nl_net member (fabric driver
+    or clock) or an nl_const0/1 member (constant tie), over several
+    seeds.  The cascade IN pins float deliberately (experiments: their
+    floats contribute zero RTSTAT-4 nets) and appear on no net and no
+    tie; CARRYIN is non-cascade under CASCADE_PINS and must be driven.
+    Diversity: the non-cascade IN pins split between fabric nets and
+    constant ties.  Mutation check: reverting the recipe to the old
+    60%-driven split fails this test (the undriven ~40% are absent)."""
+    for seed in range(8):
+        d = _design(seed, ['DSP48E2'], [('DSP48E2_X0Y0', 'DSP48E2')])
+        gen_design.recipe_hard(d, 'DSP48E2_X0Y0', 'DSP48E2')
+        path = tmp_path / ('drive%d.tcl' % seed)
+        d.emit(str(path))
+        net, const = _pin_lines(path.read_text())
+        noncasc = set()
+        for dr, pin in _E2_IN:
+            full = 'c1/' + pin
+            if gen_design.CASCADE_PINS.search(pin):
+                # Cascade float: on no net and on no tie.
+                assert full not in net and full not in const, (seed, pin)
+            else:
+                assert full in net or full in const, (seed, pin)
+                if pin != 'CLK':
+                    noncasc.add(full)
+        # Routing diversity among the non-cascade IN pins.
+        assert noncasc & net, (seed, 'no fabric-driven pin')
+        assert noncasc & const, (seed, 'no tied pin')
+
+
+def test_emit_force_flag_never_floats(tmp_path):
+    """emit()'s hard-pin float leak (r < 0.16, or no sources at all)
+    floats non-forced hard sinks and ties forced ones instead.
+
+    (a) Without sources the leak is deterministic ("not allsrc"):
+    every non-forced hard sink floats, every forced one is tied to
+    const0.  (b) With sources the non-forced float rate is the
+    documented ~16% (r < 0.16); forced pins are never floated."""
+    site = 'DSP48E2_X0Y0'
+    d = _design(1, ['DSP48E2'], [(site, 'DSP48E2')])
+    nf = ['c2/H%d' % i for i in range(200)]
+    fo = ['c3/F%d' % i for i in range(200)]
+    for p in nf:
+        d.add_sink(p, site, 'data', hard=True)
+    for p in fo:
+        d.add_sink(p, site, 'data', hard=True, force=True)
+    path = tmp_path / 'force_a.tcl'
+    d.emit(str(path))
+    net, const = _pin_lines(path.read_text())
+    for p in nf:
+        assert p not in net and p not in const, p
+    for p in fo:
+        assert p in const, p          # not allsrc: the const0 branch
+        assert p not in net, p
+    d = _design(2, ['DSP48E2'], [(site, 'DSP48E2')])
+    d.sources.append(('c9/Q', 0, 0))
+    nf = ['c2/G%d' % i for i in range(2000)]
+    fo = ['c3/E%d' % i for i in range(2000)]
+    for p in nf:
+        d.add_sink(p, site, 'data', hard=True)
+    for p in fo:
+        d.add_sink(p, site, 'data', hard=True, force=True)
+    path = tmp_path / 'force_b.tcl'
+    d.emit(str(path))
+    net, const = _pin_lines(path.read_text())
+    rate = sum(1 for p in nf if p not in net and p not in const) \
+        / float(len(nf))
+    assert 0.12 < rate < 0.21, rate
+    for p in fo:
+        assert p in net or p in const, p
+
+
+# ---------------------------------------------------------------------------
+# --max-focus-cells: the focused-design runtime cap
+# ---------------------------------------------------------------------------
+
+def test_max_focus_cells_cap(tmp_path):
+    """generate(focus=..., max_focus_cells=N) caps the cells generated
+    per focused primitive kind (design.meta and the emitted nl_cell
+    lines); a cap above the count is a no-op and the default (None)
+    generates them all."""
+    sites = [('DSP48E2_X0Y%d' % i, 'DSP48E2') for i in range(200)]
+    prims = {'DSP48E2': _prim('DSP48E2')}
+    seed = 5
+    out = tmp_path / 'base.tcl'
+    gen_design.generate(_FakeDie(sites), prims, seed, str(out), 1.0,
+                        focus='^DSP48E2$')
+    meta = (tmp_path / 'design.meta').read_text()
+    n_base = int(re.search(r'DSP48E2:(\d+)', meta).group(1))
+    n_cells = len(re.findall(r'^nl_cell \S+ DSP48E2 ',
+                             out.read_text(), re.M))
+    assert n_base == n_cells > 5
+    for cap in (5, n_base + 10):
+        out2 = tmp_path / ('cap%d.tcl' % cap)
+        gen_design.generate(_FakeDie(sites), prims, seed, str(out2),
+                            1.0, focus='^DSP48E2$',
+                            max_focus_cells=cap)
+        got = int(re.search(r'DSP48E2:(\d+)',
+                            (tmp_path / 'design.meta').read_text()
+                            ).group(1))
+        want = min(cap, n_base)
+        assert got == want, (cap, got, want)
+        assert len(re.findall(r'^nl_cell \S+ DSP48E2 ',
+                              out2.read_text(), re.M)) == want
+
+
+def test_cli_max_focus_cells(tmp_path, monkeypatch):
+    """--max-focus-cells is a gen_design CLI arg plumbed to generate()
+    (run_designs.py passes its post-'--' args through unchanged); the
+    default is None (no cap)."""
+    tiles = tmp_path / 'tiles.txt'
+    tiles.write_text('part xcku3p-sfvb784-1-e kintexuplus kintexuplus\n')
+    seen = {}
+
+    def fake_generate(die, prims, seed, out, density, hard=True,
+                      pips=None, focus=None, max_focus_cells=None):
+        seen.update(focus=focus, max_focus_cells=max_focus_cells)
+
+    monkeypatch.setattr(gen_design.primlib, 'load', lambda p: {})
+    monkeypatch.setattr(gen_design, 'generate', fake_generate)
+    argv = ['gen_design.py', '--tiles', str(tiles),
+            '--prims', str(tmp_path / 'prims.txt'),
+            '--seed', '1', '--out', str(tmp_path / 'design.tcl'),
+            '--focus', '^DSP48E2$']
+    monkeypatch.setattr(sys, 'argv', argv)
+    gen_design.main()
+    assert seen == dict(focus='^DSP48E2$', max_focus_cells=None)
+    monkeypatch.setattr(sys, 'argv', argv + ['--max-focus-cells', '7'])
+    gen_design.main()
+    assert seen == dict(focus='^DSP48E2$', max_focus_cells=7)
 
 
 # ---------------------------------------------------------------------------
@@ -541,3 +695,39 @@ def test_recipe_cmac_minimal(tmp_path):
     for p in pins:
         name = p.split('/', 1)[-1]
         assert 'SERDES' not in name, p
+
+# ---------------------------------------------------------------------------
+# The safety-net cascade regexp: Python <-> Tcl drift check
+# ---------------------------------------------------------------------------
+
+def test_tcl_safety_net_cascade_regexp_matches_python():
+    """nl_fix_dsp_float (netlist.tcl) inlines gen_design.py's
+    CASCADE_PINS regexp: the Tcl pattern, extracted from the source,
+    must match the same set of DSP48E2 pin names as the Python one
+    (drift on either side fails this test).  Pin names come from the
+    prims dump when present, the UNISIM-mirroring fixture otherwise."""
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(repo, 'generic', 'tcl', 'netlist.tcl')) as f:
+        src = f.read()
+    i = src.index('proc nl_fix_dsp_float')
+    body = src[i:src.index('\n}\n', i)]
+    m = re.search(r'set casc "([^"]*)"', body)
+    a = re.search(r'append casc "([^"]*)"', body)
+    assert m and a, 'cannot extract the cascade regexp from netlist.tcl'
+    tcl_re = re.compile(m.group(1) + a.group(1))
+    names = []
+    dump = os.path.join(repo, 'build', 'meta', 'prims',
+                        'UltraScalePlus.txt')
+    if os.path.exists(dump):
+        with open(dump) as f:
+            for line in f:
+                if line.startswith('prim DSP48E2 '):
+                    names = [t.split(':', 1)[1] for t in line.split()[2:]
+                             if t.startswith(('IN:', 'OUT:'))]
+                    break
+    if not names:
+        names = [p for _, p in _E2_IN + _E2_OUT]
+    assert names, 'no DSP48E2 pin names found'
+    for name in names:
+        assert bool(tcl_re.search(name)) == \
+            bool(gen_design.CASCADE_PINS.search(name)), name

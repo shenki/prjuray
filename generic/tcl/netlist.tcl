@@ -577,6 +577,41 @@ proc nl_fix_dangling {} {
     }
 }
 
+# Safety net for the DSP48E2 recipe -- a generator bug detector, scoped
+# to DSP48E2 (the tested detector; extending it to other hard macros is
+# trivial if evidence appears).  A floating non-cascade IN pin of the
+# macro leaves a net of the macro itself (parent = the DSP cell) that
+# the router cannot resolve: DRC RTSTAT-4 "No routable drivers" (whose
+# severity Vivado refuses to lower) kills write_bitstream and the
+# repair loop can only answer by removing DSPs.  Before placing, such
+# pins are found by the leaf-driver test (fresh state: the pin has no
+# net at all; built state: its macro-internal net has no leaf OUT pin),
+# tied to ground (the proven constant path) and counted: "dspfloat N"
+# in nl.log, nonzero meaning the generator floated a pin its recipe
+# drives.
+proc nl_fix_dsp_float {} {
+    # CASCADE_PINS of gen_design.py (the pattern the experiments used).
+    set casc "(CAS|^(AC|BC|PC)(IN|OUT)|^CARRYCASC|^MULTSIGN|"
+    append casc "^(A|B|P)CIN|^(A|B|P)COUT)"
+    set pins [get_pins -quiet -of_objects \
+                   [get_cells -quiet -filter {REF_NAME == DSP48E2}] \
+                   -filter {DIRECTION == IN}]
+    set float [list]
+    foreach p $pins {
+        if {[regexp $casc [get_property REF_PIN_NAME $p]]} continue
+        set n [get_nets -quiet -of_objects $p]
+        set drv [get_pins -quiet -leaf -of_objects $n \
+                       -filter {DIRECTION == OUT}]
+        if {$n eq "" || [llength $drv] == 0} { lappend float $p }
+    }
+    if {[llength $float]} {
+        nl_log "dspfloat [llength $float]"
+        if {[catch {nl_tie_gnd $float} e]} {
+            nl_log "dspfloat-tie [string range $e 0 150]"
+        }
+    }
+}
+
 # "Instance GND of type GND is not Placeable": constant cells inserted by
 # Vivado (e.g. for the CI pin of a carry chain whose neighbour was removed)
 # that cannot be placed.  Blame the cells they drive.
@@ -684,6 +719,12 @@ proc nl_finish {{relaxclk 0}} {
         }
     }
     nl_fix_bufg_inv
+    # Before placing: tie any DSP48E2 non-cascade IN pin the generator
+    # left floating (safety net / generator bug detector; the repair
+    # loop below could only answer such pins by removing DSPs).
+    if {[catch {nl_fix_dsp_float} e]} {
+        nl_log "dspfloat-err [string range $e 0 150]"
+    }
     foreach d [get_drc_checks] {
         catch {set_property SEVERITY Warning $d}
     }
