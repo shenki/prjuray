@@ -7,7 +7,10 @@ Bit Database (Segbits)
 
 The bit database records, for each tile type, which configuration bits belong
 to which named feature.  It is the central documentation artefact and the
-input to downstream tools (nextpnr, VTR, F4PGA flows).
+input to downstream tools (nextpnr, VTR, F4PGA flows).  The feature names
+are also the FASM naming layer -- the interchange text format and the
+disassembly tooling on top of these names are specified in
+:doc:`/format/fasm`.
 
 File formats
 ============
@@ -149,6 +152,8 @@ Export
 See Also
 ========
 
+* :doc:`/format/fasm` — the FASM naming layer (line shape, dialect,
+  disassembly)
 * :doc:`/methodology/index` — methodology overview
 * :doc:`/methodology/tile_grid` — tile grid
 * :doc:`/methodology/differential_analysis` — how the DB is generated

@@ -70,6 +70,9 @@ steps (from :source:`generic/README.md`):
    * - Checking / decoding
      - ``python/check.py``
      - undocumented bit report, FASM
+   * - FASM naming / disassembly
+     - ``python/bit2fasm.py`` (naming layer ``python/fasmnames.py``)
+     - canonical ``.fasm`` text, decode report
 
 See :doc:`/methodology/tile_grid` and :doc:`/methodology/bit_database` for
 detail.

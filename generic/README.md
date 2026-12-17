@@ -26,6 +26,7 @@ the bitstream.
 | Package pins | `tcl/dump_packagepins.tcl`, run by `dump_packagepins.sh`, `python/export_packagepins.py` | `build/meta/packagepins/<part>.txt`, `build/db/<arch>/packagepins/<part>.csv` |
 | Mux groups | `python/export_muxgroups.py` (the segbits SP-feature correlations; optional site-pip topology and design corpus) | `build/db/<arch>/sitetypes/muxgroup_<tiletype>.json`, `build/logs/muxgroups_<arch>.md` |
 | Checking / decoding | `python/check.py` | undocumented bit report, FASM, mux-group violations (`--muxgroups`) |
+| FASM disassembly | `python/bit2fasm.py` (naming layer `python/fasmnames.py`) | canonical `.fasm` text, decode report, unknown-bit annotations |
 | Tile grid A/B test | `tg_eval.sh <variant> <die> <tilegrid.json>` (single die DBs, `check.py`, `python/check_cmp.py`) | `build/tilegrid_exp/dbeval/{inst,<variant>}_<die>/` |
 | Bit encoding analysis | `python/explain_bit.py`, `python/bit_xtab.py` (features x bit values table) | stdout |
 | Timing data | `tcl/dump_timing.tcl`, run by `python/timing.py` | `build/timing/<Vivado version>/<arch>/<die>/` |
@@ -909,6 +910,71 @@ one group IS the violation).  What it does NOT catch: spec 1.3's class
 FASM level (the feature-level reference implementation spec 4.6 chose);
 such bits surface only through the undocumented-bits report.  Without
 the flag, nothing runs and the output is unchanged.
+
+## FASM layer
+
+The database's feature names are the FASM (FPGA Assembly) naming layer:
+the line-oriented interchange text format that keeps tools away from the
+bitstream, and the disassembly direction on top of it.  The format
+chapter is [`docs/format/fasm.rst`](../docs/format/fasm.rst) (line
+shape, the 7-series comparison, the dialect decision, defaults
+semantics); the library is `python/fasmnames.py` (line parser /
+emitter / canonical form, the `--standard` escape map, tilegrid +
+site-key + DB-key resolution), the CLI is `python/bit2fasm.py`:
+
+```
+python3 generic/python/bit2fasm.py --die <die> (--bit <file.bit> |
+    --designs <dir>) [--fasm FILE] [--report FILE] [--skip-defaults]
+    [--standard] [--tile-type REGEX] [--roi-x1 .. --roi-y2 N]
+    [--muxgroups DIR]
+# or published-DB mode, no build tree needed:
+python3 generic/python/bit2fasm.py --db database/prjuray-db-ultrascaleplus
+    --die xcku3p --arch UltraScalePlus --bit <file.bit> --fasm out.fasm
+```
+
+**Dialect: raw names.**  FASM text uses the segbits feature names
+verbatim -- the published vocabulary is only 63.4% standard-grammar
+clean (`=` 61.5k, `@` ~27k, `->` 9.6k, `'` 5.8k, `&` 4.5k lines), so
+the raw dialect is the canonical text (bijective, lossless, zero
+escape) and the clean subset is standard-compatible as-is.  An
+optional escaped view (`--standard`, `fasmnames.escape_name`) maps the
+dirty characters to letter/underscore tokens; its injectivity is
+asserted by test over the whole in-repo DB (`tests/test_fasmnames.py`,
+the spec 6-V3 gate that also re-proves every DB refresh).
+
+**Decoding.**  `bit2fasm` runs the same engine as `check.py`
+(`frames_explicit`/`frames_sequential` fallback -> `set_bits` ->
+`RegionMap` -> per-region `decode_type`), per input rather than
+first-input-only, and emits canonical (sorted, unique) `<tile
+instance>.<tile-relative feature>` lines plus one annotation line per
+undocumented bit (`{unknown_bit="<tile>.<frame>_<bit>"}`, the prjxray
+disassembler style).  `--report` carries check.py's own numbers (the
+same decode engine, asserted equal by test) plus per-tile-type
+set/feature/undocumented counts.  `--skip-defaults` is the issue #24
+view with a precise rule: default bits leave the *set accounting*,
+features are never omitted (US+ default bitstreams are non-zero --
+`defaults_<type>.db` -- and the FASM text carries design features
+only, defaults staying out of band).  `--tile-type` / `--roi-x1..y2`
+are reading filters (frame-set restriction for READING; ROI assembly
+is a later stage), `--muxgroups DIR` re-runs the Stage 3B semantic
+validator over the decoded lines (bounded violation list on stdout,
+full list in `--report`, exit 1 -- semantic errors fail, undocumented
+bits stay reported-not-failed).
+
+Site keys need no translation: `features.py` already defines them
+tile-relative (`<prefix>_X<dx>Y<dy>` relative to the lowest
+same-prefix sites in the tile), so the naming layer resolves and
+validates (tilegrid instance <-> type, site-key inventory from the
+segbits names + optional `dump_sitetypes` dump, DB-key existence via
+`check.Database`) rather than converting coordinates.
+
+Empty tile types (`segbits_dsp.db`, `segbits_cmac.db`: 0 bytes) are
+reserved vocabulary pending documentation -- a database gap, not a
+naming blocker; the tools degrade gracefully (the format chapter lists
+them).  Assembly (`fasm2frames`, `required_features` export, the
+`.bit` writer) is the next stage; the round-trip test suite
+(frames -> FASM -> frames) extends `tests/test_bit2fasm.py`'s
+disassembly-identity half when it lands.
 
 ## Configuration registers and bitstream options
 

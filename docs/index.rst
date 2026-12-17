@@ -24,6 +24,7 @@ to develop a free and open Verilog to bitstream toolchain for these devices.
    format/bitstream_container
    format/frames
    format/crc
+   format/fasm
 
 .. toctree::
    :maxdepth: 2

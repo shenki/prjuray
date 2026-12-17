@@ -306,10 +306,14 @@ def col_region_keys(col):
     return col._region_keys
 
 
-def check_ids(col, db, ids, fasm=None):
-    """Returns (unowned bit count, {tile type: Counter(bit -> count)}).
+def check_ids(col, db, ids, fasm=None, unknown_instance=False):
+    """Returns (unowned bit count, {key: Counter(bit -> count)}).
     If fasm is a list, decoded "<tile>.<feature>" lines are appended.
-    Vectorised; same results (and Counter order) as check_ids_ref."""
+    Vectorised; same results (and Counter order) as check_ids_ref.
+    unknown_instance keys the Counters by tile INSTANCE
+    (col.regions[r][0]) instead of tile type -- bit2fasm's annotation
+    granularity; without it (check.py's default path) nothing changes.
+    """
     rm = col.rmap
     pos, reg, code = rm.pairs(ids)
     kidx_of, keys = col_region_keys(col)
@@ -331,8 +335,9 @@ def check_ids(col, db, ids, fasm=None):
     # A bit is documented when some owner documents it.
     bad = ~_member(np.unique(pos[doc]), pos)
     unknown = collections.defaultdict(collections.Counter)
+    key = 0 if unknown_instance else 1
     for r, b in zip(reg[bad].tolist(), rm.names(code[bad])):
-        unknown[col.regions[r][1]][b] += 1
+        unknown[col.regions[r][key]][b] += 1
     check_ids.undocumented_bits = len(np.unique(pos[bad]))
     return col.unowned(ids, rm.owned(ids, pos)), unknown
 
