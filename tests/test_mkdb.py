@@ -1,0 +1,238 @@
+# Copyright 2020-2026 F4PGA Authors
+# SPDX-License-Identifier: Apache-2.0
+"""Tests for the mkdb greedy cover's naming (generic/python/mkdb.py).
+
+Hermetic: synthetic corpora only -- no real DB, no design tree, no
+Vivado.  Covers the corpus-composition naming stabilization:
+
+* conjunction operand order is canonical (lexicographic), so the same
+  operand set keeps one name across corpus compositions (the union run
+  renamed BMULTSEL=B&AMULTSEL=A to AMULTSEL=A&BMULTSEL=B because the
+  pair-candidate order follows within-target counts),
+* cover selection is presentation-order (shuffle) independent and
+  PYTHONHASHSEED independent,
+* gain ties break by feature_order, the documented preference rule
+  (value-less ``CFG[i]`` before ``CFG[i]=0``, ``=0`` before ``=1``),
+* the segbits/defaults/counts/unexplained line grammar is unchanged.
+"""
+import os
+import random
+import subprocess
+import sys
+
+import mkdb
+
+BIT = '00_001'
+
+
+def _write(tmp_path, res, tt='T'):
+    """write_db() into tmp_path; returns the four output files."""
+    out = str(tmp_path)
+    mkdb.write_db(out, tt, 0, res)
+    suffix = tt.lower()
+    texts = {}
+    for name in (f'segbits_{suffix}.db', f'defaults_{suffix}.db',
+                 f'counts_{suffix}.txt', f'unexplained_{suffix}.txt'):
+        with open(os.path.join(out, name)) as f:
+            texts[name] = f.read()
+    return texts
+
+
+# ------------------------------------------------- conjunction order
+
+# A pair-cover corpus (mirrors the DSP AMULTSEL/BMULTSEL case):
+#   b is set in 36 of 48 samples (p = 0.75, so named features need
+#   nf >= 25 to pass the chance filter); R implies b and is the single
+#   cover; the residual {s34, s35} is covered by the conjunction Z&M
+#   (25 samples, no violations, chance ok: 25*ln(0.75) < ln(1e-3)).
+#   The candidate order puts Z (the lexicographically LATER operand)
+#   first -- its within-residual score is higher (nf 26 vs 29) -- so
+#   the unfixed code named the pair Z&M; the canonical name is M&Z.
+_Z = 'T.X0Y0.BEL.ZMULTSEL=Z'
+_M = 'T.X0Y0.BEL.MMULTSEL=M'
+_R = 'T.X0Y0.BEL.RR=1'
+
+
+def _conj_corpus():
+    samples = [({_R, _Z, _M}, [BIT])] * 23   # s0..s22
+    samples += [({_R}, [BIT])] * 11          # s23..s33
+    samples += [({_Z, _M}, [BIT])] * 2       # s34, s35
+    samples += [({_Z}, [])]                  # s36: Z violates b
+    samples += [({_M}, [])] * 4              # s37..s40: M violates b
+    samples += [({}, [])] * 7                # s41..s47: empty
+    return samples
+
+
+def test_conjunction_operand_order_canonical(tmp_path):
+    res = mkdb.correlate(_conj_corpus())
+    conj = [f for f in res['feat_bits'] if '&' in f]
+    assert conj == [f'{_M}&{_Z}'], (
+        'the pair must be named with its operands in lexicographic '
+        f'order; got {conj} (unfixed order: {_Z}&{_M})')
+    a, b = conj[0].split('&')
+    assert a < b
+    # the pair completes the cover: nothing left unexplained
+    assert not res['unexplained']
+    # and the segbits line grammar is unchanged
+    texts = _write(tmp_path, res)
+    line = [l for l in texts['segbits_t.db'].splitlines()
+            if '&' in l][0]
+    assert line == f'T.{_M}&{_Z} {BIT}'
+
+
+def test_conjunction_order_presentation_independent():
+    """The same corpus presented with the features in different orders
+    (seeded shuffles of the feature lists) correlates identically: the
+    candidate order follows the corpus counts, not the input order."""
+    base = _conj_corpus()
+    expected = mkdb.correlate(base)
+    for seed in (0, 7, 42):
+        rng = random.Random(seed)
+        presented = []
+        for fs, bs in base:
+            fl = sorted(fs)
+            rng.shuffle(fl)
+            presented.append((fl, bs))
+        res = mkdb.correlate(presented)
+        assert {k: sorted(v) for k, v in res['feat_bits'].items()} == \
+            {k: sorted(v) for k, v in expected['feat_bits'].items()}
+
+
+# ------------------------------------------------- gain-tie preference
+
+# Three features with identical gain (2) on the bit: feature_order
+# picks T.X0Y0.BEL.X[0] (value-less) first, then T.X0Y0.BEL.X[0]=0
+# (a prefix sorts before its =0 extension); T.X0Y0.BEL.X[1] must not
+# be named.  Under a reversed tie-break the cover would name X[1].
+_P = 'T.X0Y0.BEL.X[0]'
+_Q = 'T.X0Y0.BEL.X[0]=0'
+_R2 = 'T.X0Y0.BEL.X[1]'
+
+
+def _tie_corpus():
+    return [({_P}, [BIT]), ({_P}, [BIT]),
+            ({_Q, _R2}, [BIT]), ({_Q, _R2}, [BIT])]
+
+
+def test_gain_tie_prefers_value_less_form():
+    res = mkdb.correlate(_tie_corpus())
+    assert set(res['feat_bits']) == {_P, _Q}, (
+        'the gain tie must break by feature_order (value-less [0] '
+        'before [0]=0 before [1]); named: '
+        f'{sorted(res["feat_bits"])}')
+
+
+def test_gain_tie_break_is_observable():
+    """A tie whose candidates cover different samples: the
+    feature_order-first one is chosen and the other is left out of
+    the cover entirely (the named-feature SET differs)."""
+    a = 'T.X0Y0.BEL.AA=1'
+    c = 'T.X0Y0.BEL.B[0]=0'
+    d = 'T.X0Y0.BEL.B[1]'
+    f = 'T.X0Y0.BEL.FILL=1'
+    samples = [({a}, [BIT])] * 3
+    samples += [({c}, [BIT]), ({c, d}, [BIT]), ({d}, [BIT]),
+                ({f}, [BIT]), ({f}, [BIT])]
+    res = mkdb.correlate(samples)
+    # after AA (gain 3), B[0]=0 / B[1] / FILL tie at 2: feature_order
+    # takes B[0]=0, then FILL (gain 2) beats B[1] (gain 1).
+    assert set(res['feat_bits']) == {a, c, f}
+    # one sample stays unexplained (the cover stopped at gain < 2)
+    assert res['unexplained'][BIT][0] == 1
+
+
+def test_feature_order_preference_rules():
+    """The documented tie-break order: site/BEL features by name
+    before PIPs (the 'AAA->PIP' pip sorts after the BEL names only
+    because of the class order, not by name); within the vector-bit
+    family the value-less form sorts before its =0 form and =0 before
+    =1."""
+    names = ['AAA->PIP', 'T.B.X=1', 'T.B.X[1]', 'T.B.X[0]=0',
+             'T.B.X=0', 'AAA', 'T.B.X[0]']
+    assert sorted(names, key=mkdb.feature_order) == [
+        'AAA',
+        'T.B.X=0',
+        'T.B.X=1',
+        'T.B.X[0]',
+        'T.B.X[0]=0',
+        'T.B.X[1]',
+        'AAA->PIP',
+    ]
+
+
+def test_correlate_names_are_in_feature_order():
+    """correlate() orders the feature vocabulary by feature_order (the
+    canonical tie-break order), never by set/hash iteration order: the
+    counts dict of the result comes out in fnames order.  With the
+    vocabulary presented as a set (as correlate() builds it), an
+    unsorted fnames would leak the hash order into the tie-breaks."""
+    samples = _conj_corpus()
+    # noise features on the empty samples widen the vocabulary (they
+    # violate the bit, so they stay out of every cover)
+    noise = [f'T.X0Y0.BEL.N{i}=1' for i in range(6)]
+    for s, f in zip(range(41, 47), noise):
+        samples[s] = ({f}, [])
+    res = mkdb.correlate(samples)
+    allf = sorted({_R, _Z, _M} | set(noise), key=mkdb.feature_order)
+    assert list(res['counts']) == allf
+    # and the cover is unaffected by the wider vocabulary
+    conj = [f for f in res['feat_bits'] if '&' in f]
+    assert conj == [f'{_M}&{_Z}']
+
+
+# ------------------------------------------------- determinism
+
+_SEED_DRIVER = (
+    'import hashlib, os, sys\n'
+    'sys.path.insert(0, os.path.join('
+    f'{os.path.dirname(os.path.dirname(os.path.abspath(__file__)))!r},'
+    " 'generic', 'python'))\n"
+    'import mkdb\n'
+    'BIT = "00_001"\n'
+    'P, Q, R = ("T.X0Y0.BEL.X[0]", "T.X0Y0.BEL.X[0]=0",\n'
+    '           "T.X0Y0.BEL.X[1]")\n'
+    'samples = [({P}, [BIT]), ({P}, [BIT]),\n'
+    '           ({Q, R}, [BIT]), ({Q, R}, [BIT])]\n'
+    'res = mkdb.correlate(samples)\n'
+    'print(hashlib.sha256(repr(sorted(\n'
+    '    (k, sorted(v)) for k, v in res["feat_bits"].items()))\n'
+    '    .encode()).hexdigest())\n'
+)
+
+
+def test_output_independent_of_hash_seed():
+    """correlate() must not depend on set iteration order: the same
+    corpus under different PYTHONHASHSEEDs gives the same names."""
+    outs = set()
+    for seed in ('0', '12345'):
+        env = dict(os.environ, PYTHONHASHSEED=seed)
+        r = subprocess.run([sys.executable, '-c', _SEED_DRIVER],
+                           env=env, capture_output=True, text=True,
+                           check=True)
+        outs.add(r.stdout.strip())
+    assert len(outs) == 1, f'output depends on PYTHONHASHSEED: {outs}'
+
+
+# ------------------------------------------------- output grammar
+
+
+def test_segbits_defaults_grammar_unchanged(tmp_path):
+    """A default bit (set in every unused tile) cleared by a feature
+    keeps the '!' negation grammar and the four-file output shape.
+
+    S=26: s0..s19 unused tiles (no features) with y set in all of them
+    (empty_set 20 >= 0.97 * 20 -> default); s20..s25 carry the clearing
+    feature CLR and no y (chance ok: (6/26)^6 < 1e-3).  CLR's sample
+    pattern equals the bit's complement, so it is named via the exact
+    match; the '!' prefix and the file formats are what is pinned."""
+    y = '00_002'
+    clr = 'BELCLR.CLR=1'
+    samples = [({}, [y])] * 20
+    samples += [({clr}, [])] * 6
+    res = mkdb.correlate(samples)
+    assert res['defaults'] == {y: 20}
+    texts = _write(tmp_path, res)
+    assert texts['segbits_t.db'] == f'T.{clr} !{y}\n'
+    assert texts['defaults_t.db'] == f'{y}\n'
+    assert texts['counts_t.txt'] == f'T.{clr} 6\n'
+    assert texts['unexplained_t.txt'] == ''

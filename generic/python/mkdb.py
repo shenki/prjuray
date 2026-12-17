@@ -223,7 +223,17 @@ def feature_order(name):
     """Order of the features in the correlation: the greedy covers break
     ties by index, so among features with identical sample patterns the
     first is chosen.  Site / BEL features (e.g. TYPE.RAMB36E1) come before
-    PIPs (wire->wire), which usually just follow them, then by name."""
+    PIPs (wire->wire), which usually just follow them, then by name.
+
+    The name order is also the documented preference rule for gain ties:
+    by prefix ordering the value-less vector-bit form sorts before its
+    zero form (``CFG[i]`` before ``CFG[i]=0``) and ``CFG=0`` before
+    ``CFG=1``.  The published DB uses both vector-bit forms widely
+    (143,720 bare vs 37,137 ``[i]=0`` feature lines, no exclusion of
+    either), so the rule is about determinism, not a published
+    preference between the forms.  Conjunction names are canonicalised
+    independently of this order: their operands are sorted
+    lexicographically (_pairs_from)."""
     return ('->' in name, name)
 
 
@@ -402,7 +412,17 @@ class Correlator:
             if gains[k] < 2:
                 break
             i, j = top[pi[k]], top[pj[k]]
-            chosen.append(fnames[i] if i == j else f'{fnames[i]}&{fnames[j]}')
+            if i == j:
+                chosen.append(fnames[i])
+            else:
+                # Canonical operand order (lexicographic): the name
+                # depends only on the operand set.  The candidate order
+                # follows the corpus's within-target counts and flips
+                # with corpus composition (AMULTSEL=A&BMULTSEL=B became
+                # BMULTSEL=B&AMULTSEL=A in the small4+dsp2 union), which
+                # renamed the same conjunction between runs.
+                a, b = fnames[i], fnames[j]
+                chosen.append(f'{a}&{b}' if a <= b else f'{b}&{a}')
             remaining &= ~G[k]
             if len(chosen) > 64:
                 break
