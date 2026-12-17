@@ -11,6 +11,13 @@ regions shared by several tiles are documented if any owner documents them.
 
 Usage:
   check.py --die <die> (--bit <file.bit> | --designs <dir>)
+      [--muxgroups <dir>]
+
+With --muxgroups, the decoded features of every input are also checked
+against the muxgroup_*.json files of <dir>: a design that selects two
+or more inputs of one mux group in one site instance of one tile
+violates the mutual exclusion (spec 4.6, pilot gate G3-6).  Without the
+flag nothing here runs and the output is unchanged.
 """
 import argparse
 import collections
@@ -22,6 +29,7 @@ import numpy as np
 
 import bitstream
 import mkdb
+import muxgroups
 import regionmap as RM
 import designdata as DD
 import dies as dieslib
@@ -414,13 +422,14 @@ def _check_one(item):
     design input is (design directory, None): its bits are loaded here, so
     that the parent holds no bit arrays."""
     idx, (name, ids), want_fasm = item
-    col, db, impl = _CHECK
+    col, db, impl, mux = _CHECK
     if ids is None:
         ids = DD.load_bits(col.df, name)
     fasm = [] if want_fasm else None
     unowned, unknown = impl(col, db, ids, fasm)
+    viol = muxgroups.check_fasm(fasm, mux) if mux is not None else None
     return len(ids), unowned, dict(unknown), fasm, \
-        impl.undocumented_bits, col.hidden
+        impl.undocumented_bits, col.hidden, viol
 
 
 def main():
@@ -439,6 +448,12 @@ def main():
     ap.add_argument('--ref', action='store_true',
                     help='per bit Python reference implementation (slow; '
                     'for equivalence tests)')
+    ap.add_argument('--muxgroups', default=None, metavar='DIR',
+                    help='also check the mux groups of DIR '
+                    '(muxgroup_*.json): flag designs whose decoded '
+                    'features select two or more inputs of one mux '
+                    'group in one site instance of one tile '
+                    '(spec 4.6, gate G3-6)')
     args = ap.parse_args()
     die = dieslib.load()[args.die]
     dbdir = os.path.join(dieslib.DB, die.arch)
@@ -466,8 +481,14 @@ def main():
             if und:
                 total['REGISTERS'].update(und)
     global _CHECK
-    _CHECK = (col, db, check_ids_ref if args.ref else check_ids)
-    todo = [(idx, inp, bool(args.fasm and idx == 0))
+    # The mux-group index (None without --muxgroups: the default path
+    # below is then byte-identical to the pre-muxgroups behaviour).
+    mux_index = muxgroups.load_index(args.muxgroups) \
+        if args.muxgroups else None
+    _CHECK = (col, db, check_ids_ref if args.ref else check_ids,
+              mux_index)
+    todo = [(idx, inp,
+             bool((args.fasm and idx == 0) or mux_index is not None))
             for idx, inp in enumerate(inputs)]
     if args.jobs > 1 and len(todo) > 1:
         # Forked workers share the collector and the database, loaded
@@ -483,15 +504,18 @@ def main():
     else:
         ex = None
         results = map(_check_one, todo)
-    for (name, _), (nset, unowned, unknown, fasm, nbits, hidden) in zip(
-            inputs, results):
-        if fasm is not None:
+    mux_report = []
+    for idx, ((name, _), (nset, unowned, unknown, fasm, nbits, hidden,
+                           viol)) in enumerate(zip(inputs, results)):
+        if fasm is not None and args.fasm and idx == 0:
             with open(args.fasm, 'w') as f:
                 f.write('\n'.join(sorted(set(fasm))) + '\n')
         n = sum(sum(c.values()) for c in unknown.values())
         # n counts a bit once per owning tile; distinct bits too
         print(f'{name}: set {nset} unowned {unowned} undocumented {n} '
               f'bits {nbits} baseline_in_tileless_rows {hidden}')
+        if viol:
+            mux_report.append((name, viol))
         total_unowned += unowned
         for tt, c in unknown.items():
             total[tt].update(c)
@@ -502,6 +526,16 @@ def main():
         print(f'{tt}: {sum(c.values())} ({len(c)} distinct) e.g. '
               f'{", ".join(f"{b}x{n}" for b, n in c.most_common(args.top))}')
     print('unowned total', total_unowned)
+    if mux_index is not None:
+        print('== mux group violations')
+        for name, viol in mux_report:
+            print(f'{name}: {len(viol)}')
+            for v in viol[:args.top]:
+                print(f'  {v}')
+            if len(viol) > args.top:
+                print(f'  ... {len(viol) - args.top} more')
+        print('mux violations total',
+              sum(len(v) for _n, v in mux_report))
     # peak memory, for the pipeline's check scheduling (without workers the
     # process itself stands for a worker)
     import resource
@@ -509,7 +543,7 @@ def main():
     kids = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss * 1024
     print(f'# check peak parent {me} worker {kids if ex else me} jobs '
           f'{min(args.jobs, len(todo)) if ex else 1}', flush=True)
-    return 1 if (total or total_unowned) else 0
+    return 1 if (total or total_unowned or mux_report) else 0
 
 
 if __name__ == '__main__':

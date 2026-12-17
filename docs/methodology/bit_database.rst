@@ -71,6 +71,32 @@ site_type_&lt;type&gt;.json / wire_intents.json
     ``wire_intents.json`` is a scaffold: the full nextpnr intent table
     with empty tiles (every wire resolves to ``GENERIC``).
 
+muxgroup_&lt;type&gt;.json
+    Input-mux groups (mutual exclusion over one multiplexer's
+    configuration bits), produced by
+    :source:`generic/python/export_muxgroups.py` from the segbits
+    database's SP-feature correlations -- no new fuzzing: the feature
+    names ``<SITE>.<BEL>.SP.<input>.<output>`` already encode the mux
+    structure.  Per tile type, every routing-BEL output mux with its
+    inputs and the bits each input selects (``set`` / ``clear`` lists
+    copied verbatim from the segbits lines, ``!`` bits -> ``clear``;
+    multi-site tile types carry an additive ``instance_bits`` map with
+    every contributing site instance's own bits -- the canonical lists
+    are one instance's record per input), the ``encoding`` derived from
+    the design corpus (``one_hot`` / ``encoded`` / ``mixed`` /
+    ``unknown`` -- never assumed; ``encoded`` / ``mixed`` do not
+    license simultaneous selection, the exclusion contract is complete
+    only for ``one_hot``) and the ``parked`` flag for the INT
+    interconnect muxes whose "no input selected" state is legal.
+    Contract: at most one input of a group may be selected per site
+    instance; :source:`generic/python/check.py`
+    ``--muxgroups`` flags violations in decoded bitstreams (pilot gate
+    G3-6, corpus validation is pilot-day work -- it needs
+    ``run_designs.py`` designs; the full violation list goes to a
+    ``.violations.txt`` sidecar of the export report).  Published flat
+    at family level; the file names are never ``mask_*.db`` (that name
+    means tile bit-ownership in this ecosystem).
+
 Documentation model
 ===================
 

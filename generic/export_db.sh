@@ -60,9 +60,15 @@ fi
 # when the site-type export has not been run for this architecture.
 # NOTE: these are prjxray-schema site files, NOT the nextpnr
 # --metadata site_type format (spec 2.2.3 -- the README table says so).
+# Mux groups (generic/python/export_muxgroups.py): arch-level
+# muxgroup_*.json from the segbits SP-feature correlations, staged
+# from the same sitetypes directory (spec 4.5); never mask_*.db --
+# that name means tile bit-ownership in this ecosystem (spec 1.2.2).
 sitestypes=$db/sitetypes
 if [ -d "$sitestypes" ]; then
     find "$sitestypes" -maxdepth 1 -name 'site_type_*.json' \
+        -exec cp -p {} "$out/" \;
+    find "$sitestypes" -maxdepth 1 -name 'muxgroup_*.json' \
         -exec cp -p {} "$out/" \;
     if [ -f "$sitestypes/wire_intents.json" ]; then
         cp -p "$sitestypes/wire_intents.json" "$out/"
@@ -100,6 +106,7 @@ nseg = len([f for f in os.listdir(out) if f.startswith('segbits_')])
 nconn = len([f for f in os.listdir(out) if f.startswith('tile_type_')])
 nsitest = len([f for f in os.listdir(out)
                if f.startswith('site_type_')])
+nmux = len([f for f in os.listdir(out) if f.startswith('muxgroup_')])
 connrows = ''
 if nconn:
     connrows = (
@@ -124,12 +131,26 @@ if nsitest:
         'prjxray-schema site files, *not* the nextpnr `--metadata` '
         'site_type format |\n'
     ).format(nsitest=nsitest)
+wirerows = ''
 if os.path.exists(os.path.join(out, 'wire_intents.json')):
-    siterows += (
+    wirerows = (
         '| `wire_intents.json` | wire-intent scaffold: the full '
         'nextpnr intent table with empty tiles (every wire resolves '
         'to GENERIC) |\n'
     )
+muxrows = ''
+if nmux:
+    muxrows = (
+        '| `muxgroup_<tiletype>.json` ({nmux} files) | per tile type: '
+        'the input mux groups -- every routing-BEL output mux with its '
+        'inputs and the configuration bits each input selects '
+        '(`set` / `clear` lists copied from the segbits database, '
+        '`!` bits -> `clear`; multi-site tile types carry an additive '
+        '`instance_bits` map with every contributing site instance\'s '
+        'own bits). Mutual exclusion: at most one input of '
+        'a group may be selected per site instance; a `parked` group '
+        '(the INT interconnect muxes) also allows no input selected |\n'
+    ).format(nmux=nmux)
 readme = f"""# prjuray-db-{arch.lower()}: {arch} bit database
 
 Bitstream documentation database for the AMD (Xilinx) {arch} dies available
@@ -152,7 +173,7 @@ send reports and changes to the Project U-Ray repository.
 | `registers.db`, `registers.txt` | configuration register settings (`BITSTREAM.*` properties) |
 | `<die>/tilegrid.json` | per die: every tile with its type, grid position and bit ranges (frame base address, frame count, bit offset and bit count within the frames) |
 | `<die>/colmap.json` | per die: grid column to frame column map |
-""" + connrows + siterows + """
+""" + connrows + siterows + muxrows + wirerows + """
 
 Tile types found only at the bottom and top edge of a clock region row, which
 have a different layout at each edge, split into two types: the top instances

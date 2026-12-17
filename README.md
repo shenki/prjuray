@@ -121,9 +121,8 @@ The last full production check on xcku025 covered only 9 designs.
 * No independent review of the databases has been done yet. That review
   is the final acceptance step.
 * The remaining undocumented bit classes listed above.
-* The databases do not yet include the mux groups (bits that must be clear
-  when another input of the same mux is selected), tile connectivity or
-  package pins that tools need to write bitstreams.
+* The databases do not yet include package pins that tools need to
+  write bitstreams.
 
 See [`generic/README.md`](generic/README.md) for how to run the flow. It
 covers the steps and tools, memory limits (`generic/vrun.sh`), the CI

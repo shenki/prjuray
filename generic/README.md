@@ -23,7 +23,8 @@ the bitstream.
 | Bit database | `python/mkdb.py` | `build/db/<arch>/segbits_<tiletype>.db`, `defaults_<tiletype>.db` |
 | Tile connectivity | `tcl/dump_connectivity.tcl`, run by `dump_connectivity.sh`, `python/export_connectivity.py` | `build/meta/connectivity/<die>.txt`, `build/db/<arch>/connectivity/` |
 | Site types / BELs | `tcl/dump_sitetypes.tcl`, run by `dump_sitetypes.sh`, `python/export_sitetypes.py` | `build/meta/sitetypes/<die>.txt`, `build/db/<arch>/sitetypes/` |
-| Checking / decoding | `python/check.py` | undocumented bit report, FASM |
+| Mux groups | `python/export_muxgroups.py` (the segbits SP-feature correlations; optional site-pip topology and design corpus) | `build/db/<arch>/sitetypes/muxgroup_<tiletype>.json`, `build/logs/muxgroups_<arch>.md` |
+| Checking / decoding | `python/check.py` | undocumented bit report, FASM, mux-group violations (`--muxgroups`) |
 | Tile grid A/B test | `tg_eval.sh <variant> <die> <tilegrid.json>` (single die DBs, `check.py`, `python/check_cmp.py`) | `build/tilegrid_exp/dbeval/{inst,<variant>}_<die>/` |
 | Bit encoding analysis | `python/explain_bit.py`, `python/bit_xtab.py` (features x bit values table) | stdout |
 | Timing data | `tcl/dump_timing.tcl`, run by `python/timing.py` | `build/timing/<Vivado version>/<arch>/<die>/` |
@@ -587,6 +588,128 @@ flagged, not fixed (spec 2.4): US+ SDF generation -- the
 `timings/<tiletype>.sdf` cell-timing input bbaexport reads, produced by
 the legacy `fuzzers/007-timing` -- is unaddressed for the new flow
 anywhere; a Stage 5+ concern.
+
+## Mux groups
+
+A *mux group* is the mutual-exclusion constraint over the configuration
+bits of one multiplexer (one BEL input selection): exactly one input is
+selected at a time, so when the bit(s) of one input are set, the bits of
+the sibling inputs must be clear -- the root README's "bits that must be
+clear when another input of the same mux is selected".  Exported as
+`muxgroup_<tiletype>.json` per tile type by `python/export_muxgroups.py`
+(into `build/db/<arch>/sitetypes/`, staged flat by `export_db.sh`).
+
+**Derivation: no new fuzzing, no new TCL, no mkdb change.**  The
+7-series / prjxray ecosystem has no first-class mux-group structure --
+mutual exclusion is encoded per feature in the segbits `!` (must-be-clear)
+bits -- and none needs to be added: the US+ groups derive from the
+published database's existing SP-feature correlations
+(`dump_features.tcl` -> `features.py` -> `mkdb.py`), pure Python over
+`segbits_*.db`.  The feature names encode the structure
+(`<SITE>.<BEL>.SP.<input>.<output>`); the grouper buckets them by the
+normalized site key (coordinates stripped -- the mux structure is
+site-invariant, the reduce-to-prototype principle), the BEL and the
+output pin.  The `set` / `clear` bit lists are copied verbatim from the
+segbits lines (`!` -> `clear`), with the consumer contract made explicit:
+given the selected input, set its `set` bits and clear the union of every
+other input's `set` and `clear` bits.
+
+For *multi-site* tile types (an HPIO_L tile holds 26 IOB sites) the
+canonical `set`/`clear` bits are one instance's record PER INPUT -- the
+canonical instances of different inputs of one group can differ.  Every
+SP group therefore carries the additive `instance_bits` map: each
+contributing site instance's own `{feature, set, clear}`.  A writer
+must resolve per-instance bits through `instance_bits` (or segbits,
+which stays the authoritative per-instance source); the canonical
+lists document the site-invariant structure, not every instance.
+
+**Never `mask_*.db`**: in this ecosystem the `mask` files mean tile
+bit-ownership, not mux groups (the tile-grid regions already carry the
+ownership information).  Nor is this the 7-series `!`-bit re-encoding --
+it is the same data with the group structure named.
+
+Wrappers handled (`python/muxgroups.py`):
+
+* *conditional* `&` features (BEL config x SP selection, e.g.
+  `OUTMUXB.SP.CY.OUT&...FFORLATCH=LATCH`) are reported as
+  `conditional_features`, never grouped as plain inputs (spec Q2);
+* the *parked* INT muxes (`PARK.<input>-><node>` features -- the
+  undriven-state muxes of `features.py`, upstream commits a7381f7 /
+  e36f7b4) become groups with `parked: true`: "no input selected" is
+  their legal default state;
+* *single-input* SP buckets (the SP of a non-mux BEL) are listed as
+  `ungrouped`, not forced into a group.
+
+The `encoding` field (`one_hot` / `encoded` / `mixed` / `unknown`) is
+derived from the design corpus, never assumed: `one_hot` when the
+co-active input count is always <= 1, `encoded` for one consistent
+co-active pattern, `mixed` for several, `unknown` without corpus
+evidence.  **Writer contract**: `encoded` / `mixed` do NOT license
+naive simultaneous selection -- the per-input `set`/`clear` exclusion
+contract above is complete only for `one_hot` (the select encoding
+itself lives in the BEL `CONFIG.*` properties this stage does not
+consume); co-activity is reported as a violation whatever the
+encoding, and the derived encodings are corpus evidence pending pilot
+gate G3-6, not consumer license.
+
+Two optional inputs, both degrading gracefully with a report note:
+
+* `--dies`: the mux *topology* from `build/meta/sitetypes/<die>.txt`
+  (the `dump_sitetypes.tcl` site-pip inventory -- every input of every
+  mux BEL, exercised or not) fills `topology_inputs` and settles
+  single-input buckets that the corpus under-exercised; without it
+  `topology_inputs` equals `exercised_inputs`;
+* `--corpus <root> --dies <die>`: the design-corpus validation
+  (`designdata.load_features` per design: no design may select two
+  inputs of one mux group in one site instance -- active input
+  *features*, per the raw site token; the bits themselves are
+  segbits-derived) and the encoding derivation.  Design corpora
+  need `run_designs.py` runs, so this is pilot-day work.
+
+```
+generic/python/export_muxgroups.py --arch <arch> [--db-dir DIR]
+    [--dies <dies>] [--corpus <root>] [--types <regex>]
+    [--out DIR] [--report FILE] [--no-cache]
+```
+
+It reads the segbits files (default `build/db/<arch>`, or `--db-dir` at
+a prjuray-db checkout), writes `muxgroup_<tiletype>.json` + the
+`.digests` cache + the consistency report `build/logs/muxgroups_<arch>.md`
+(per-type group / input counts and encodings, the wrapper-handling stats,
+the exercised-vs-topology gaps and the validation violations -- the full
+violation list goes to the `muxgroups_<arch>.violations.txt` sidecar, so
+the G3-6 gate can explain every one).
+
+Pilot gates (Vivado machine, before publishing):
+
+* **G3-5 mux-group completeness**: every SP segbits feature of a type is
+  a mux-group input, a `conditional_features` entry or an `ungrouped`
+  entry (the report's accounting identity
+  `sp == inputs + ungrouped + folded`); every site-pip-inventory input
+  of a mux BEL appears (exercised or not) -- the input gaps are listed
+  with counts, not errors.
+* **G3-6 mutual exclusion over the corpus**: for the test die's design
+  set (+ held-out designs), per mux PER SITE INSTANCE the co-active
+  input count is <= 1 (or the encoding derives to `encoded` with a
+  consistent select pattern), and `check.py --muxgroups <dir>` on
+  held-out bitstreams reports 0 violations; every violation must be
+  explained (e.g. a parked-mux default state) -- the report's
+  `.violations.txt` sidecar carries the full list, never a truncated
+  one.  Prerequisite: `run_designs.py` designs of
+  the test die, then
+  `export_muxgroups.py --arch <arch> --dies <die> --corpus <root>`.
+
+The checker gate is wired into `check.py`: `--muxgroups <dir>` loads the
+`muxgroup_*.json` of DIR and flags any design whose decoded features
+select two or more inputs of one mux group in one SITE INSTANCE of one
+tile (SP features bucket by their raw site token -- the IOBs of one HPIO
+tile are independent muxes; the `!`-bit decode already guarantees each
+matched feature's own clear bits, so the co-activity of two features of
+one group IS the violation).  What it does NOT catch: spec 1.3's class
+(b) -- sibling set-bits set WITHOUT a feature match -- is invisible at
+FASM level (the feature-level reference implementation spec 4.6 chose);
+such bits surface only through the undocumented-bits report.  Without
+the flag, nothing runs and the output is unchanged.
 
 ## Configuration registers and bitstream options
 
