@@ -586,7 +586,12 @@ proc nl_fix_dangling {} {
 # loop can only answer by removing DSPs.  Before placing, such pins are
 # found in bulk: the non-cascade IN pins of the DSP48E2 cells, minus
 # (a) pins with no net (fresh state) and (b) IN pins on nets without a
-# leaf OUT driver (built state, macro-internal nets).  Cascade pins
+# leaf OUT driver (built state, macro-internal nets).  Constant nets
+# (nl_const0/nl_const1 by the repair code's name idiom, plus any
+# GROUND/POWER TYPE) are excluded from (b): their driver pins are not
+# leaf-visible (pilot evidence -- the s6 scan flagged ~36.5k
+# constant-tie pins as driverless), and tying to them IS the intended
+# connection, so they must never classify as floating.  Cascade pins
 # float by design (experiments: zero RTSTAT-4 contribution) and are
 # skipped by the same regexp -- inside the query where possible.
 # Everything passed to -of_objects is an OBJECT collection: pin NAME
@@ -683,9 +688,26 @@ proc nl_fix_dsp_float {} {
                 foreach nm [get_property NAME $dn] { dict set dseen $nm 1 }
             }
         }
+        # Constant nets never classify as floating (their driver pins
+        # are not leaf-visible; tying to them IS the intended
+        # connection): excluded by name idiom plus a best-effort bulk
+        # TYPE query -- a merged constant net may carry a different
+        # name, and a failing TYPE query leaves the name exclusion
+        # (which is sufficient on its own).
+        set ground [dict create]
+        if {[llength $nets]} {
+            set tyes [list]
+            if {![catch { set tyes [get_property TYPE $nnames] }]} {
+                foreach nm $nnames t $tyes {
+                    if {$t in {GROUND POWER}} { dict set ground $nm 1 }
+                }
+            }
+        }
         # IN pins of the driverless nets (objects): the per-net query
         # is the generator-bug path (normally zero nets).
         foreach n $nets nm $nnames {
+            if {$nm in {nl_const0 nl_const1}} continue
+            if {[dict exists $ground $nm]} continue
             if {![dict exists $dseen $nm]} {
                 set ip [get_pins -quiet -of_objects $n \
                                         -filter {DIRECTION == IN}]

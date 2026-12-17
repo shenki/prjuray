@@ -43,15 +43,21 @@ named in the timing line; (e2) NETS WITHOUT LEAF OUT PINS -- the empty
 driven-set path ties the driverless nets' IN pins; (e3) SUSPECT: the
 nets query comes back empty despite pins existing (stub knob, the s3
 regression) -- the sanity cap (F > max(4096, N/4)) refuses the tie and
-logs "dspfloat-suspect F of N".  A floating non-cascade OUT pin
+logs "dspfloat-suspect F of N"; (e4) CONSTANT-TIED pins whose constant
+nets carry NO leaf-visible driver (the s6 pilot discovery: a GND/VCC
+cell's driver pin is not returned by get_pins -leaf, so constant nets
+look driverless) -- the name/TYPE exclusion keeps them out of the
+floating classification: no suspect/count lines, no re-ties.  A
+floating non-cascade OUT pin
 (d0/P[0], no net) in case_tie/case_clean/case_scale pins the query's
 DIRECTION == IN filter: a mutant dropping it ties the OUT pin.
 
 Mutation checks: deleting the scan fails the small cases; the per-pin
-mutant fails the scale count; removing the sanity cap fails e3; the
-object->name mutant fails the scale marker assertion (and the tie-set
-assertions of the small cases); removing an empty-collection guard
-trips the stub's 17-161 strictness in e1/e3.
+mutant fails the scale count; removing the sanity cap fails e3;
+removing the constant-net exclusion fails e4; the object->name mutant
+fails the scale marker assertion (and the tie-set assertions of the
+small cases); removing an empty-collection guard trips the stub's
+17-161 strictness in e1/e3.
 
 Skipped when tclsh is not installed (as in tests/test_connectivity_tcl.py).
 """
@@ -210,6 +216,17 @@ proc get_property {prop objs} {
             continue
         }
         if {$prop eq "NAME"} { lappend res $o; continue }
+        if {$prop eq "TYPE"} {
+            # Constant nets carry GROUND/POWER (e4, the pilot's
+            # constant-net discovery); everything else defaults to
+            # SIGNAL (the proc's bulk TYPE query must never error).
+            if {[info exists ::NETTYPE($o)]} {
+                lappend res $::NETTYPE($o)
+            } else {
+                lappend res SIGNAL
+            }
+            continue
+        }
         if {[info exists ::CREF($o)] && $prop eq "REF_NAME"} {
             lappend res $::CREF($o)
             continue
@@ -521,16 +538,51 @@ proc case_suspect {} {
     puts OK
 }
 
+# (e4) Constant-tied pins: the stub's constant nets carry NO leaf OUT
+# driver -- the real-Vivado discovery (a GND/VCC cell's driver pin is
+# not returned by get_pins -leaf, so constant nets look "driverless"
+# to the leaf test; the s6 scan flagged ~36.5k tied pins this way).
+# The exclusion (name idiom + GROUND/POWER TYPE) must keep them out
+# of the floating classification: no suspect line, no count line, no
+# re-ties.  A mutant removing the exclusion ties them (F=3 <= cap,
+# the tie would take) and fails here.
+proc case_constnets {} {
+    global TIED
+    array set ::CREF {d0 DSP48E2}
+    array set ::CPINS {
+        d0 {d0/A[0] d0/A[1] d0/ALUMODE[0] d0/ACIN[0]}
+    }
+    array set ::PDIR {
+        {d0/A[0]} IN {d0/A[1]} IN {d0/ALUMODE[0]} IN {d0/ACIN[0]} IN
+    }
+    array set ::PINNET {{d0/A[0]} nl_const0 {d0/A[1]} nl_const1
+                        {d0/ALUMODE[0]} nl_const0}
+    # No NETOUT entries: the constant nets' driver pins are not
+    # leaf-visible (the pilot's discovery).
+    array set ::NETTYPE {nl_const0 GROUND nl_const1 POWER}
+    nl_fix_dsp_float
+    if {[llength $TIED]} {
+        error "constnets: tied $TIED (constant-net exclusion missing?)"
+    }
+    if {[log_has "dspfloat "]} { error "constnets: logged a count line" }
+    if {[log_has "dspfloat-suspect"]} { error "constnets: suspect logged" }
+    if {![regexp {dspfloat-scan \d+ ms nets=2} [log_txt]]} {
+        error "constnets: scan line malformed"
+    }
+    puts OK
+}
+
 switch -- [lindex $argv 1] {
-    tie       { case_tie }
-    cascade   { case_cascade }
-    clean     { case_clean }
-    empty     { case_empty }
-    scale     { case_scale }
-    pristine  { case_pristine }
-    nodriver  { case_nodriver }
-    suspect   { case_suspect }
-    default   { error "unknown case [lindex $argv 1]" }
+    tie        { case_tie }
+    cascade    { case_cascade }
+    clean      { case_clean }
+    empty      { case_empty }
+    scale      { case_scale }
+    pristine   { case_pristine }
+    nodriver   { case_nodriver }
+    suspect    { case_suspect }
+    constnets  { case_constnets }
+    default    { error "unknown case [lindex $argv 1]" }
 }
 '''
 
@@ -629,6 +681,18 @@ def test_safety_net_suspect_cap(tmp_path):
     the sanity cap refuses the tie (F = N > max(4096, N/4)) and logs
     dspfloat-suspect instead of corrupting a healthy netlist."""
     proc = run_case(tmp_path, 'suspect')
+    assert proc.returncode == 0, proc.stderr
+    assert 'OK' in proc.stdout
+
+
+@pytest.mark.skipif(shutil.which('tclsh') is None,
+                    reason='tclsh not installed')
+def test_safety_net_constant_nets_not_floating(tmp_path):
+    """(e4) Constant-tied pins whose constant nets carry no
+    leaf-visible driver (the s6 pilot discovery: GND/VCC driver pins
+    are not returned by -leaf) must not classify as floating -- no
+    suspect/count lines, no re-ties."""
+    proc = run_case(tmp_path, 'constnets')
     assert proc.returncode == 0, proc.stderr
     assert 'OK' in proc.stdout
 
