@@ -582,27 +582,117 @@ proc nl_fix_dangling {} {
 # trivial if evidence appears).  A floating non-cascade IN pin of the
 # macro leaves a net of the macro itself (parent = the DSP cell) that
 # the router cannot resolve: DRC RTSTAT-4 "No routable drivers" (whose
-# severity Vivado refuses to lower) kills write_bitstream and the
-# repair loop can only answer by removing DSPs.  Before placing, such
-# pins are found by the leaf-driver test (fresh state: the pin has no
-# net at all; built state: its macro-internal net has no leaf OUT pin),
-# tied to ground (the proven constant path) and counted: "dspfloat N"
-# in nl.log, nonzero meaning the generator floated a pin its recipe
-# drives.
+# severity Vivado refuses to lower) kills write_bitstream and the repair
+# loop can only answer by removing DSPs.  Before placing, such pins are
+# found in bulk: the non-cascade IN pins of the DSP48E2 cells, minus
+# (a) pins with no net (fresh state) and (b) IN pins on nets without a
+# leaf OUT driver (built state, macro-internal nets).  Cascade pins
+# float by design (experiments: zero RTSTAT-4 contribution) and are
+# skipped by the same regexp.  Floating pins are tied to ground in one
+# batched call (the proven constant path) and counted: "dspfloat N"
+# (nonzero = generator bug), plus a per-run "dspfloat-scan <ms> ms
+# nets=<n> chunks=<k>" timing line (the F2 measurement the pilots
+# collect; on the nets=0-with-DSPs anomaly it names the DSP count).
+# Every bulk query consumes bounded chunks (8000 names: the single
+# ~189k-name get_nets call of a 1,060-DSP design is the untested
+# marshalling failure behind the 17-161 'object' errors) and every
+# collection-consuming call is guarded: an empty collection skips its
+# class instead of throwing.
 proc nl_fix_dsp_float {} {
     # CASCADE_PINS of gen_design.py (the pattern the experiments used).
     set casc "(CAS|^(AC|BC|PC)(IN|OUT)|^CARRYCASC|^MULTSIGN|"
     append casc "^(A|B|P)CIN|^(A|B|P)COUT)"
-    set pins [get_pins -quiet -of_objects \
-                   [get_cells -quiet -filter {REF_NAME == DSP48E2}] \
-                   -filter {DIRECTION == IN}]
+    set t0 [clock milliseconds]
     set float [list]
-    foreach p $pins {
-        if {[regexp $casc [get_property REF_PIN_NAME $p]]} continue
-        set n [get_nets -quiet -of_objects $p]
-        set drv [get_pins -quiet -leaf -of_objects $n \
-                       -filter {DIRECTION == OUT}]
-        if {$n eq "" || [llength $drv] == 0} { lappend float $p }
+    set netnames [list]
+    set noncasc [list]
+    set nchunks 0
+    set dsps [get_cells -quiet -filter {REF_NAME == DSP48E2}]
+    set ndsp [llength $dsps]
+    if {$ndsp} {
+        set cs 8000
+        set pins [get_pins -quiet -of_objects $dsps \
+                      -filter {DIRECTION == IN}]
+        # Non-cascade IN pin names (the cascades float by design).
+        if {[llength $pins]} {
+            foreach n [get_property NAME $pins] \
+                    r [get_property REF_PIN_NAME $pins] {
+                if {![regexp $casc $r]} { lappend noncasc $n }
+            }
+        }
+        # (A) The nets of the non-cascade pins, in bounded chunks; the
+        # per-chunk results are name-unioned.
+        set nseen [dict create]
+        for {set i 0} {$i < [llength $noncasc]} {incr i $cs} {
+            incr nchunks
+            set ns [get_nets -quiet -of_objects \
+                        [lrange $noncasc $i [expr {$i + $cs - 1}]]]
+            if {[llength $ns]} {
+                foreach nm [get_property NAME $ns] { dict set nseen $nm 1 }
+            }
+        }
+        set netnames [lsort [dict keys $nseen]]
+        # (a) Fresh state: non-cascade pins that sit on no net.
+        set oseen [dict create]
+        if {[llength $netnames]} {
+            for {set i 0} {$i < [llength $netnames]} {incr i $cs} {
+                set ip [get_pins -quiet -of_objects \
+                    [lrange $netnames $i [expr {$i + $cs - 1}]] \
+                    -filter {DIRECTION == IN}]
+                if {[llength $ip]} {
+                    foreach nm [get_property NAME $ip] {
+                        dict set oseen $nm 1
+                    }
+                }
+            }
+        }
+        foreach nm $noncasc {
+            if {![dict exists $oseen $nm]} { lappend float $nm }
+        }
+        # (b) Built state: nets with no leaf OUT driver (macro-internal).
+        set loseen [dict create]
+        if {[llength $netnames]} {
+            for {set i 0} {$i < [llength $netnames]} {incr i $cs} {
+                set lo [get_pins -quiet -leaf -of_objects \
+                    [lrange $netnames $i [expr {$i + $cs - 1}]] \
+                    -filter {DIRECTION == OUT}]
+                if {[llength $lo]} {
+                    foreach nm [get_property NAME $lo] {
+                        dict set loseen $nm 1
+                    }
+                }
+            }
+        }
+        # The nets those leaf OUT pins drive (the driven set).
+        set dseen [dict create]
+        set leafout [dict keys $loseen]
+        for {set i 0} {$i < [llength $leafout]} {incr i $cs} {
+            set dn [get_nets -quiet -of_objects \
+                        [lrange $leafout $i [expr {$i + $cs - 1}]]]
+            if {[llength $dn]} {
+                foreach nm [get_property NAME $dn] { dict set dseen $nm 1 }
+            }
+        }
+        # IN pins of the driverless nets: normally zero (the generator
+        # is tested clean); the per-net query is the generator-bug path.
+        foreach nm $netnames {
+            if {![dict exists $dseen $nm]} {
+                set ip [get_pins -quiet -of_objects $nm \
+                                        -filter {DIRECTION == IN}]
+                if {[llength $ip]} {
+                    foreach p [get_property NAME $ip] { lappend float $p }
+                }
+            }
+        }
+    }
+    set ms [expr {[clock milliseconds] - $t0}]
+    set nn [llength $netnames]
+    if {!$nn && $ndsp && [llength $noncasc]} {
+        # (Bulk get_nets empty despite pins existing: the marshalling
+        # anomaly the chunking targets -- logged for the pilot triage.)
+        nl_log "dspfloat-scan $ms ms nets=0 chunks=$nchunks with $ndsp DSPs"
+    } else {
+        nl_log "dspfloat-scan $ms ms nets=$nn chunks=$nchunks"
     }
     if {[llength $float]} {
         nl_log "dspfloat [llength $float]"
