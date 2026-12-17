@@ -26,6 +26,7 @@ import collections
 import glob
 import json
 import os
+import re
 import sys
 
 import packagepins as pp
@@ -725,24 +726,66 @@ def px_sitetypes(pxdb, fam):
     return out
 
 
+# A site-pin key may carry the Vivado hierarchical NAME of the site
+# (<SITE>_X<col>Y<row>/<pin>, e.g. BSCAN_X0Y0/CAPTURE): our legacy
+# exports (the dump's get_site_pins NAME, per-instance keys) and the
+# Stage 2 tile_type sites.  The published prjxray-db schema keys
+# site_pins per TYPE with bare names -- the 275-file verification
+# corpus (commit b47e478: 234 prjxray-db-openxc7 + 41 old prjuray-db
+# zynqusp/site_types files) carries 51336 pin keys, none structured
+# (SCHEMA_DECISION.md) -- so the comparison normalises both sides to
+# the bare convention.  A bare key never matches the pattern (it would
+# need the _X<col>Y<row>/ structure), so the normalisation is a no-op
+# on published files.
+SITE_PIN_PREFIX_RE = re.compile(
+    r'^[A-Za-z0-9]+(?:_[A-Za-z0-9]+)*_X[0-9]+Y[0-9]+/')
+
+
+def norm_site_pins(pins):
+    """{bare pin: direction} of a site_pins dict whose keys may carry
+    the hierarchical site prefix; returns (view, conflicts) where
+    conflicts lists (pin, first, other) -- directions one side's own
+    keys disagreed on once collapsed onto one bare pin (the legacy
+    per-instance keys hid exactly this class of disagreement, so a
+    conflict is reported, never silently deduped)."""
+    view = {}
+    conflicts = []
+    for key in sorted(pins):
+        bare = SITE_PIN_PREFIX_RE.sub('', key, count=1)
+        d = pins[key].get('direction')
+        if bare in view and view[bare] != d:
+            conflicts.append((bare, view[bare], d))
+        else:
+            view[bare] = d
+    return view, conflicts
+
+
 def compare_site_types(o, px):
     """site_pins name + direction and site_pips key + from/to pairs of
     two site-type JSONs (prjxray-db schema; our additive fields ignored)
-    -> per-type diff dict."""
+    -> per-type diff dict.  The pin keys are normalised to the bare
+    per-type convention on both sides (norm_site_pins), so a legacy
+    instance-prefixed export compares against a published bare-keyed
+    one; pin_conflicts lists the directions one side's own keys
+    disagreed on."""
     r = {
         'pins_ok': 0, 'pins_missing': [], 'pins_extra': [],
-        'dir_mismatch': [],
+        'dir_mismatch': [], 'pin_conflicts': [],
         'pips_ok': 0, 'pips_missing': [], 'pips_extra': [],
         'pips_pair_diff': [],
     }
-    op, pp = o.get('site_pins', {}), px.get('site_pins', {})
+    op, oconf = norm_site_pins(o.get('site_pins', {}))
+    pp, pconf = norm_site_pins(px.get('site_pins', {}))
+    r['pin_conflicts'] = (
+        [f'ours: site pin {n} instances disagree ({a!r} vs {b!r})'
+         for n, a, b in oconf]
+        + [f'prjxray: site pin {n} instances disagree ({a!r} vs {b!r})'
+           for n, a, b in pconf])
     for name in sorted(set(op) & set(pp)):
-        if (op[name].get('direction') == pp[name].get('direction')):
+        if op[name] == pp[name]:
             r['pins_ok'] += 1
         else:
-            r['dir_mismatch'].append(
-                (name, op[name].get('direction'),
-                 pp[name].get('direction')))
+            r['dir_mismatch'].append((name, op[name], pp[name]))
     r['pins_missing'] = sorted(set(op) - set(pp))
     r['pins_extra'] = sorted(set(pp) - set(op))
     kp = lambda d: {k: (v.get('from_pin'), v.get('to_pin'))
@@ -769,8 +812,12 @@ def report_site_types(st_dir, pxdb, devices):
     w('Our `site_type_*.json` against the prjxray-db checkout: '
       '`site_pins` name + direction sets and `site_pips` key sets with '
       'their from / to pairs (our additive `bels` / `alternate_types` '
-      'fields are ignored).  Pilot gate G3-3; US+ site types have no '
-      'prjxray-db counterpart and stay ours-only.\n')
+      'fields are ignored).  Pin keys are normalised to the bare '
+      'per-type convention on both sides (an instance-prefixed legacy '
+      'export compares against the published keys; a direction '
+      'disagreement between one side\'s own instance keys is a '
+      'conflict, reported not deduped).  Pilot gate G3-3; US+ site '
+      'types have no prjxray-db counterpart and stay ours-only.\n')
     ours = load_ours_sitetypes(st_dir)
     if not ours:
         w(f'No site_type_*.json in `{st_dir}` (run '
@@ -803,8 +850,9 @@ def report_site_types(st_dir, pxdb, devices):
                 px = json.load(f)
             r = compare_site_types(ours[st], px)
             bad += len(r['pins_missing']) + len(r['pins_extra']) \
-                + len(r['dir_mismatch']) + len(r['pips_missing']) \
-                + len(r['pips_extra']) + len(r['pips_pair_diff'])
+                + len(r['dir_mismatch']) + len(r['pin_conflicts']) \
+                + len(r['pips_missing']) + len(r['pips_extra']) \
+                + len(r['pips_pair_diff'])
             ex = ', '.join(f'`{n}` {x!r} vs {y!r}'
                            for n, x, y in r['dir_mismatch'][:3])
             w(f'| {st} | {r["pins_ok"]} | '
@@ -834,6 +882,8 @@ def report_site_types(st_dir, pxdb, devices):
                                          for n in r['pins_extra'][:6]))
             for n, x, y in r['dir_mismatch'][:6]:
                 diffs.append(f'direction `{n}` {x!r} vs {y!r}')
+            for c in r['pin_conflicts'][:6]:
+                diffs.append(c)
             if r['pips_missing']:
                 diffs.append('site PIPs only in ours: '
                              + ', '.join(f'`{k}`'
@@ -880,6 +930,98 @@ def report_site_types(st_dir, pxdb, devices):
 
 
 PP_FIELDS = ('bank', 'site', 'tile', 'pin_function')
+
+# Part-name mapping (G4-5): our Vivado-canonical parts vs the reference
+# DB's part directories.  Two layouts, verified over the checkouts: the
+# Series7 concatenation (xa7s15cpga196-1I <-> xc7s15cpga196-1 / -1IL /
+# -1Q / -2) and the dashed US+ / old-prjuray-db form
+# (xazu1eg-sbva484-1-i <-> xczu3eg-sfvc784-1-e).  The mismatch
+# originates in the reference's naming, not ours: openxc7/prjxray-db
+# uses the commercial vendor part numbers where our build tree carries
+# the Vivado-canonical automotive ones (SCHEMA_DECISION.md).  The
+# mapping is registry-driven and conservative: the device of an
+# exported part comes from the die registry (the parts.txt device
+# column via dies.load()), the candidate reference devices are that
+# device and its xa<->xc swap, and a match requires the same family
+# directory, the device as a directory prefix, the same package (the
+# exact remainder -- never a different package) and the same
+# speed-grade digits; the temp letter ranks the candidates (exact,
+# then the reference's grade-less base name, then any -- prjxray-db
+# publishes byte-identical CSVs across the grades of a package,
+# packagepins.py, so the ranking never changes the compared pins),
+# and the report names the matched pair.
+
+
+def swap_family_prefix(device):
+    """xa7s15 -> xc7s15 and xc7s15 -> xa7s15 (the fork's "a" family
+    prefix vs the vendor prefix; None when the device carries neither,
+    so no swap is ever guessed)."""
+    if device.startswith('xa'):
+        return 'xc' + device[2:]
+    if device.startswith('xc'):
+        return 'xa' + device[2:]
+    return None
+
+
+def parse_part_tail(name):
+    """(package, speed-grade digits, temp) of a part-name remainder,
+    or None when it is not <package>[-<grade><qual>][-<temp>].  The
+    package vocabulary of build/meta/parts.txt (every package of every
+    family): [a-z]{3,4}[0-9]{3,4} -- cpga196, clg485, ffva676,
+    sfvc784 ...; the grade is the leading digits (US+ qualifiers L/LV
+    and the Series7 temp letters I/Q/IL rank, they do not key)."""
+    m = re.match(r'^-?([a-z]{3,4}[0-9]{3,4})'
+                 r'(?:-([0-9]+)([A-Za-z]*))?'
+                 r'(?:-([A-Za-z]+))?$', name)
+    if m is None:
+        return None
+    return m.group(1), m.group(2) or '', (m.group(3) or '') + \
+        (m.group(4) or '')
+
+
+def map_our_part(part, pxparts, owner):
+    """(reference part directory, mapping note) for one of our exports
+    in one family's reference part directories, or (None, None).
+
+    ``owner`` is the part's (device, arch) from the die registry; only
+    a device of the run's ARCH maps.  A candidate directory must start
+    with the registry device or its family-prefix swap and its
+    remainder must parse to the same package and the same speed-grade
+    digits; the temp letter ranks the candidates (exact, then the
+    reference's grade-less base name, then any)."""
+    if owner is None or owner[1] != ARCH:
+        return None, None
+    dev = owner[0]
+    if not part.startswith(dev):
+        return None, None
+    ours = parse_part_tail(part[len(dev):])
+    if ours is None:
+        return None, None
+    pkg, grade, temp = ours
+    devices = [dev]
+    swap = swap_family_prefix(dev)
+    if swap is not None:
+        devices.append(swap)
+    best = None
+    for ref in sorted(pxparts):
+        cand = next((c for c in devices if ref.startswith(c)), None)
+        if cand is None:
+            continue
+        tail = parse_part_tail(ref[len(cand):])
+        if tail is None or tail[0] != pkg or tail[1] != grade:
+            continue
+        rank = (0 if tail[2].lower() == temp.lower()
+                else 1 if not tail[2] else 2)
+        if best is None or (rank, ref) < (best[0], best[1]):
+            best = (rank, ref, cand, tail[2])
+    if best is None:
+        return None, None
+    rank, ref, cand, rtemp = best
+    note = (f'{part} -> {ref}: device {dev}'
+            + ('' if cand == dev else f' -> {cand}')
+            + f', package {pkg}, speed grade {grade}, '
+              f'temp {temp or "-"} vs {rtemp or "-"}')
+    return ref, note
 
 
 def load_ours_packagepins(pp_dir):
@@ -939,9 +1081,15 @@ def compare_package_pins(ours, px):
     return r
 
 
-def report_package_pins(pp_dir, pxdb):
+def report_package_pins(pp_dir, pxdb, owners=None):
     """The --package-pins section: our <part>.csv exports against the
-    prjxray-db / prjuray-db checkout, per family, per shared part."""
+    prjxray-db / prjuray-db checkout, per family, per shared part.
+
+    ``owners`` maps our part names to their (device, arch) from the
+    die registry; it enables the counterpart mapping (map_our_part)
+    for the exports whose names differ from the reference's by the
+    family prefix / the speed-temp suffix.  Without it only the exact
+    part-directory names match (the pre-mapping behaviour)."""
     out = ['## Package pins\n']
     w = out.append
     w('Our `<part>.csv` exports against the prjxray-db / prjuray-db '
@@ -952,6 +1100,13 @@ def report_package_pins(pp_dir, pxdb):
       'dropped the fabric-GT rows whose `get_sites` was empty '
       '(fuzzers/005-pins/generate.tcl) -- pins only in ours with a '
       'transceiver-class site / tile are those drops.\n')
+    if owners:
+        w('Part directories match by exact name or through the die-'
+          'registry counterpart mapping: the same silicon under the '
+          'reference\'s vendor part numbers (family-prefix swap '
+          'xa<->xc, same package, same speed-grade digits; the temp '
+          'letter ranks, the reference\'s grade-less name the base) '
+          '-- the matched pairs are listed per family.\n')
     ours = load_ours_packagepins(pp_dir)
     if not ours:
         w(f'No *.csv in `{pp_dir}` (run generic/dump_packagepins.sh + '
@@ -965,9 +1120,17 @@ def report_package_pins(pp_dir, pxdb):
             pxparts[os.path.basename(os.path.dirname(path))] = path
         if not pxparts:
             continue
-        shared = sorted(set(ours) & set(pxparts))
+        pairs = {}
+        for part in sorted(ours):
+            if part in pxparts:
+                pairs[part] = (part, None)
+                continue
+            ref, note = map_our_part(part, pxparts,
+                                     (owners or {}).get(part))
+            if ref is not None:
+                pairs[part] = (ref, note)
         w(f'### {fam}\n')
-        if not shared:
+        if not pairs:
             w('No part directory of this family matches an export of '
               'ours.\n')
             continue
@@ -976,9 +1139,9 @@ def report_package_pins(pp_dir, pxdb):
         w('| --- | --- | --- | --- | --- | --- |')
         results = {}
         norm_total = 0
-        for part in shared:
+        for part, (ref, _note) in pairs.items():
             matched.add(part)
-            px = pp.read_csv(pxparts[part])
+            px = pp.read_csv(pxparts[ref])
             r = compare_package_pins(ours[part], px)
             results[part] = r
             norm_total += r['bank_norm']
@@ -986,11 +1149,18 @@ def report_package_pins(pp_dir, pxdb):
               f'{len(r["gt_dropped"])} | {len(r["extra"])} | '
               f'{len(r["field_diff"])} |')
         w('')
+        notes = [n for _ref, n in pairs.values() if n]
+        if notes:
+            w('Counterpart mapping (registry device + family-prefix '
+              'swap, same package, same speed-grade digits):')
+            for n in notes:
+                w(f'* {n}')
+            w('')
         if norm_total:
             w(f'Empty-bank normalizations: {norm_total} (the old '
               'DB\'s SYSMONE4 rows carry an empty bank field, ours '
               'the `-` marker -- expected, not a diff).\n')
-        bad = [p for p in shared
+        bad = [p for p in pairs
                if results[p]['missing'] or results[p]['extra']
                or results[p]['gt_dropped'] or results[p]['field_diff']]
         if not bad:
@@ -1071,6 +1241,36 @@ def main():
     dbdir = args.db or os.path.join(args.build, 'db', ARCH)
 
     alldies = dieslib.load()
+    # The die registry's ownership of every exported part: part ->
+    # (device, arch) for the package-pin counterpart mapping (the
+    # device is the registry device the part name starts with -- the
+    # parts.txt device column DieInfo.parts was built from).
+    owners = {}
+    for d in alldies.values():
+        for p in d.parts:
+            dev = max((x for x in d.devices if p.startswith(x)),
+                      key=len, default=d.name)
+            owners.setdefault(p, (dev, d.arch))
+    # Device aliases for the reference's vendor naming: the fork's
+    # dies carry the "a" family prefix (xa7s15) where prjxray-db uses
+    # the vendor prefix (xc7s15) -- same silicon, same family, and
+    # only within one arch.  A name claimed by two dies of the arch
+    # is dropped (never guess).
+    aliases = {}
+    banned = set()
+    for d in alldies.values():
+        if d.arch != ARCH:
+            continue
+        for dev in d.devices:
+            for name in (dev, swap_family_prefix(dev)):
+                if name is None or name in banned:
+                    continue
+                old = aliases.get(name)
+                if old is None:
+                    aliases[name] = d.name
+                elif old != d.name:
+                    banned.add(name)
+                    del aliases[name]
     devices = []
     for fam in ARCH_FAMILIES[ARCH]:
         for path in sorted(glob.glob(os.path.join(
@@ -1083,6 +1283,9 @@ def main():
                 # prjuray-db names devices by part
                 if dev in d.devices or dev in d.parts:
                     die = d.name
+            if die is None:
+                # the vendor-prefix naming of the same silicon
+                die = aliases.get(dev)
             devices.append((fam, dev, die, path))
 
     out = []
@@ -1203,7 +1406,8 @@ def main():
         pp_dir = args.package_pins or os.path.join(dbdir,
                                                    'packagepins')
         if os.path.isdir(pp_dir):
-            pp_lines = report_package_pins(pp_dir, args.prjxray_db)
+            pp_lines = report_package_pins(pp_dir, args.prjxray_db,
+                                           owners)
         else:
             print(f'no package-pin export {pp_dir}', file=sys.stderr)
 

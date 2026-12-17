@@ -964,3 +964,120 @@ def test_export_g37_join_prefixed(tmp_path, monkeypatch):
     assert 'site pin O of site type SLICEM: direction IN != OUT' \
         in report
 
+
+def test_xcheck_norm_site_pins():
+    # The legacy per-instance keys collapse onto the bare convention;
+    # a bare key is untouched (idempotent on published files); an
+    # instance disagreement is a conflict, never a silent dedup.
+    view, conf = xc.norm_site_pins({
+        'BSCAN_X0Y0/CAPTURE': {'direction': 'OUT'},
+        'BSCAN_X0Y2/CAPTURE': {'direction': 'OUT'},
+        'TDO': {'direction': 'IN'},
+    })
+    assert view == {'CAPTURE': 'OUT', 'TDO': 'IN'}
+    assert conf == []
+    view, conf = xc.norm_site_pins({
+        'SLICE_X0Y0/A': {'direction': 'IN'},
+        'SLICE_X1Y0/A': {'direction': 'OUT'},
+    })
+    assert view == {'A': 'IN'}
+    assert conf == [('A', 'IN', 'OUT')]
+    # A bare pin that merely contains "_X" is no site prefix (the
+    # pattern needs the _X<col>Y<row>/ structure -- the old DB's
+    # TSTRINGEN_X stays).
+    assert xc.norm_site_pins(
+        {'TSTRINGEN_X': {'direction': 'IN'}})[0] == {'TSTRINGEN_X':
+                                                     'IN'}
+
+
+def test_xcheck_site_types_legacy_prefixed(tmp_path):
+    # The gate against a legacy (prefixed) export of ours and a
+    # published (bare) prjxray-db: the normalised comparison passes.
+    pxdb = tmp_path / 'pxdb'
+    ours = tmp_path / 'ours'
+    _write_sitetypes(str(pxdb / 'spartan7'), 'site_type_BSCAN.json', {
+        'type': 'BSCAN',
+        'site_pins': {'CAPTURE': {'direction': 'OUT'},
+                      'TDO': {'direction': 'IN'}},
+        'site_pips': {},
+    })
+    os.makedirs(str(pxdb / 'spartan7' / 'xc7s15'))
+    _write_sitetypes(str(ours), 'site_type_BSCAN.json', {
+        'type': 'BSCAN',
+        'site_pins': {
+            'BSCAN_X0Y0/CAPTURE': {'direction': 'OUT'},
+            'BSCAN_X0Y2/CAPTURE': {'direction': 'OUT'},
+            'BSCAN_X0Y0/TDO': {'direction': 'IN'},
+            'BSCAN_X0Y2/TDO': {'direction': 'IN'}},
+        'site_pips': {},
+    })
+    out = xc.report_site_types(str(ours), str(pxdb),
+                               [('spartan7', 'xc7s15', 'xa7s15',
+                                 None)])
+    text = '\n'.join(out)
+    assert '| BSCAN | 2 | 0 / 0 | 0' in text
+    assert 'All shared site types match' in text
+
+
+def test_xcheck_site_types_pin_conflict(tmp_path):
+    # The disagreement the legacy per-instance keys hid: two instances
+    # of one type with different directions on the same bare pin is a
+    # reported conflict (bad > 0), never a silent dedup.
+    pxdb = tmp_path / 'pxdb'
+    ours = tmp_path / 'ours'
+    _write_sitetypes(str(pxdb / 'spartan7'), 'site_type_BSCAN.json', {
+        'type': 'BSCAN',
+        'site_pins': {'CAPTURE': {'direction': 'OUT'}},
+        'site_pips': {},
+    })
+    os.makedirs(str(pxdb / 'spartan7' / 'xc7s15'))
+    _write_sitetypes(str(ours), 'site_type_BSCAN.json', {
+        'type': 'BSCAN',
+        'site_pins': {
+            'BSCAN_X0Y0/CAPTURE': {'direction': 'OUT'},
+            'BSCAN_X0Y2/CAPTURE': {'direction': 'IN'}},
+        'site_pips': {},
+    })
+    out = xc.report_site_types(str(ours), str(pxdb),
+                               [('spartan7', 'xc7s15', 'xa7s15',
+                                 None)])
+    text = '\n'.join(out)
+    assert 'ours: site pin CAPTURE instances disagree' in text
+    assert 'All shared site types match' not in text
+
+
+def test_xcheck_device_alias_maps_die(tmp_path, monkeypatch):
+    # The vendor-prefix device name of the same silicon resolves to
+    # our die through the registry alias (xc7s15 -> xa7s15, same arch
+    # only): the tile grid summary names the die instead of "not a
+    # WebPACK die" (the plan's cosmetic blocker, same root cause as
+    # the package-pin mapping).
+    build = tmp_path / 'build'
+    pxdb = tmp_path / 'pxdb'
+    os.makedirs(str(pxdb / 'spartan7' / 'xc7s15'))
+    with open(str(pxdb / 'spartan7' / 'xc7s15' / 'tilegrid.json'), 'w') \
+            as f:
+        json.dump({}, f)
+    os.makedirs(str(build / 'meta'))
+    with open(str(build / 'meta' / 'die_groups.json'), 'w') as f:
+        json.dump([{'arch': 'spartan7',
+                    'devices': [{'device': 'xa7s15',
+                                 'part': 'xa7s15cpga196-1I'}]}], f)
+    (build / 'meta' / 'parts.txt').write_text(
+        'xa7s15cpga196-1I spartan7 spartan7 xa7s15 cpga196 -1I '
+        'Webpack\n')
+    out = tmp_path / 'xcheck.md'
+    monkeypatch.setenv('URAY_BUILD', str(build))
+    monkeypatch.delitem(sys.modules, 'dies', raising=False)
+    try:
+        sys.argv = ['xcheck_prjxray.py', '--prjxray-db', str(pxdb),
+                    '--out', str(out), '--build', str(build),
+                    '--devices', 'xc7s15', '--tilegrid-only']
+        xc.main()
+        text = out.read_text()
+        assert '| spartan7 | xc7s15 | xa7s15 |' in text
+        assert 'not a WebPACK die' not in text
+        # No tilegrid export of ours at <db>/xa7s15: said, not guessed.
+        assert 'no tilegrid for our die' in text
+    finally:
+        sys.modules.pop('dies', None)

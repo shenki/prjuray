@@ -943,6 +943,167 @@ def test_xcheck_default_output_unchanged(tmp_path, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+# 7b. Part-name mapping (the G4-5 counterpart layer): the reference DB
+# names the same silicon with the vendor part numbers (xc7s15cpga196-1)
+# where our build tree carries the Vivado-canonical automotive ones
+# (xa7s15cpga196-1I) -- SCHEMA_DECISION.md.  The mapping is
+# registry-driven: the device comes from the die registry, the package
+# must match exactly, the speed-grade digits key, the temp letter ranks
+# (exact, then the reference's grade-less base name, then any).
+
+
+def test_swap_family_prefix():
+    assert xc.swap_family_prefix('xa7s15') == 'xc7s15'
+    assert xc.swap_family_prefix('xc7s15') == 'xa7s15'
+    assert xc.swap_family_prefix('xcku3p') == 'xaku3p'
+    assert xc.swap_family_prefix('xazu1eg') == 'xczu1eg'
+    # A device carrying neither prefix: no swap is ever guessed.
+    assert xc.swap_family_prefix('xqvm720') is None
+
+
+def test_parse_part_tail():
+    # The two layouts of the checkouts: the Series7 concatenation and
+    # the dashed US+ / old-prjuray-db form (the package vocabulary of
+    # parts.txt: [a-z]{3,4}[0-9]{3,4}).
+    assert xc.parse_part_tail('cpga196-1I') == ('cpga196', '1', 'I')
+    assert xc.parse_part_tail('cpga196-1IL') == ('cpga196', '1', 'IL')
+    assert xc.parse_part_tail('cpga196-2') == ('cpga196', '2', '')
+    assert xc.parse_part_tail('-sfvc784-1-e') == ('sfvc784', '1', 'e')
+    assert xc.parse_part_tail('-ffva676-1L-i') == ('ffva676', '1',
+                                                   'Li')
+    # Not a part tail: no package at the boundary, junk groups.
+    assert xc.parse_part_tail('5cpga196') is None
+    assert xc.parse_part_tail('cpga196-1-2-3') is None
+
+
+# (our part, registry (device, arch), reference dirs, expected
+# counterpart) -- the G2 blocker pair plus one family per Series7
+# family and both US+ layouts (synthetic xa-side names where our
+# registry has none yet).
+MAP_PAIRS = [
+    # spartan7 -- the G2 blocker: -1I has no exact temp match in the
+    # reference's {-1, -1IL, -1Q, -2}, so the grade-less base -1 wins.
+    ('xa7s15cpga196-1I', ('xa7s15', 'Series7'),
+     {'xc7s15cpga196-1': 1, 'xc7s15cpga196-1IL': 1,
+      'xc7s15cpga196-1Q': 1, 'xc7s15cpga196-2': 1},
+     'xc7s15cpga196-1'),
+    # An exact temp match beats the base name.
+    ('xa7s15cpga196-1Q', ('xa7s15', 'Series7'),
+     {'xc7s15cpga196-1': 1, 'xc7s15cpga196-1Q': 1},
+     'xc7s15cpga196-1Q'),
+    ('xa7s15csga225-2I', ('xa7s15', 'Series7'),
+     {'xc7s15csga225-1': 1, 'xc7s15csga225-2': 1},
+     'xc7s15csga225-2'),
+    # artix7 / kintex7 / zynq7 / virtex7: the same rule over the other
+    # four family dirs.
+    ('xa7a50tcpg236-2I', ('xa7a50t', 'Series7'),
+     {'xc7a50tcpg236-2': 1, 'xc7a50tcpg236-2L': 1,
+      'xc7a50tcpg236-3': 1}, 'xc7a50tcpg236-2'),
+    ('xa7k160tfbg484-3', ('xa7k160t', 'Series7'),
+     {'xc7k160tfbg484-3': 1, 'xc7k160tfbg484-2L': 1},
+     'xc7k160tfbg484-3'),
+    ('xa7z020clg400-1I', ('xa7z020', 'Series7'),
+     {'xc7z020clg400-1': 1, 'xc7z020clg400-3': 1},
+     'xc7z020clg400-1'),
+    ('xa7vx485tffg1761-2I', ('xa7vx485t', 'Series7'),
+     {'xc7vx485tffg1761-2': 1}, 'xc7vx485tffg1761-2'),
+    # kintexuplus (the dashed US+ layout): the grade qualifier L of
+    # ours ranks under the reference's plain grade digit 1.
+    ('xcku3p-ffva676-1L-i', ('xcku3p', 'UltraScalePlus'),
+     {'xcku3p-ffva676-1-i': 1, 'xcku3p-ffva676-2-e': 1},
+     'xcku3p-ffva676-1-i'),
+    # zynquplus: the xa->xc swap against the old prjuray-db part dirs;
+    # the different device (zu3eg) never matches.
+    ('xazu1eg-sbva484-1-i', ('xazu1eg', 'UltraScalePlus'),
+     {'xczu1eg-sbva484-1-e': 1, 'xczu3eg-sfvc784-1-e': 1},
+     'xczu1eg-sbva484-1-e'),
+]
+
+
+def test_map_our_part_pairs(monkeypatch):
+    for part, owner, pxparts, expect in MAP_PAIRS:
+        monkeypatch.setattr(xc, 'ARCH', owner[1])
+        ref, note = xc.map_our_part(part, pxparts, owner)
+        assert ref == expect, (part, ref, expect)
+        if expect is not None:
+            assert part in note and ref in note
+
+
+def test_map_our_part_negative(monkeypatch):
+    monkeypatch.setattr(xc, 'ARCH', 'Series7')
+    px = {'xc7s15cpga196-1': 1, 'xc7s15csga225-1': 1}
+    owner = ('xa7s15', 'Series7')
+    # A different package never matches (the conservatism requirement).
+    assert xc.map_our_part('xa7s15cpga196-1I', {'xc7s15csga225-1': 1},
+                           owner)[0] is None
+    # A different device never matches (xc7s25 is not a candidate).
+    assert xc.map_our_part('xa7s15cpga196-1I', {'xc7s25cpga196-1': 1},
+                           owner)[0] is None
+    # A different speed grade does not match (the digits key).
+    assert xc.map_our_part('xa7s15cpga196-3I', px, owner)[0] is None
+    # No registry owner: no mapping (exact-name matching only).
+    assert xc.map_our_part('xa7s15cpga196-1I', px, None)[0] is None
+    # A device of another arch does not map in this run.
+    assert xc.map_our_part('xa7s15cpga196-1I', px,
+                           ('xa7s15', 'UltraScalePlus'))[0] is None
+    # A part name the registry device does not prefix.
+    assert xc.map_our_part('xa7s99cpga196-1I', px, owner)[0] is None
+
+
+def test_xcheck_package_pins_mapped(tmp_path, monkeypatch):
+    # The G2 blocker end to end: our xa7s15 CSV against the reference's
+    # xc7s15 part dir, driven by the registry owners.
+    monkeypatch.setattr(xc, 'ARCH', 'Series7')
+    pxdb = tmp_path / 'pxdb'
+    ours = tmp_path / 'ours'
+    rows = ['pin,bank,site,tile,pin_function',
+            'A10,14,IOB_X0Y43,LIOB33_X0Y43,'
+            'IO_L3N_T0_DQS_EMCCLK_14']
+    _write_pp(str(pxdb / 'spartan7' / 'xc7s15cpga196-1'),
+              'package_pins.csv', rows)
+    _write_pp(str(ours), 'xa7s15cpga196-1I.csv', rows)
+    owners = {'xa7s15cpga196-1I': ('xa7s15', 'Series7')}
+    out = xc.report_package_pins(str(ours), str(pxdb), owners)
+    text = '\n'.join(out)
+    assert '| xa7s15cpga196-1I | 1 | 0 | 0 | 0 | 0 |' in text
+    assert 'Counterpart mapping' in text
+    assert 'xa7s15cpga196-1I -> xc7s15cpga196-1' in text
+    assert 'device xa7s15 -> xc7s15' in text
+    # The mapped part is no longer "without a counterpart".
+    assert 'without a counterpart' not in text
+    # Without the owners the mapping is off: the pre-mapping behaviour.
+    out = xc.report_package_pins(str(ours), str(pxdb))
+    assert 'without a counterpart' in '\n'.join(out)
+
+
+def test_xcheck_package_pins_exact_wins(tmp_path, monkeypatch):
+    # An exact part-directory name beats any mapped candidate.
+    monkeypatch.setattr(xc, 'ARCH', 'Series7')
+    pxdb = tmp_path / 'pxdb'
+    ours = tmp_path / 'ours'
+    _write_pp(str(pxdb / 'spartan7' / 'xc7s15cpga196-1'),
+              'package_pins.csv', [
+                  'pin,bank,site,tile,pin_function',
+                  'A10,99,IOB_X0Y43,LIOB33_X0Y43,OTHER_14'])
+    _write_pp(str(pxdb / 'spartan7' / 'xc7s15cpga196-1Q'),
+              'package_pins.csv', [
+                  'pin,bank,site,tile,pin_function',
+                  'A10,14,IOB_X0Y43,LIOB33_X0Y43,'
+                  'IO_L3N_T0_DQS_EMCCLK_14'])
+    _write_pp(str(ours), 'xc7s15cpga196-1Q.csv', [
+        'pin,bank,site,tile,pin_function',
+        'A10,14,IOB_X0Y43,LIOB33_X0Y43,'
+        'IO_L3N_T0_DQS_EMCCLK_14'])
+    out = xc.report_package_pins(str(ours), str(pxdb),
+                                 {'xc7s15cpga196-1Q':
+                                  ('xc7s15', 'Series7')})
+    text = '\n'.join(out)
+    # Compared against the -1Q dir (ok), not the -1 dir (field diff).
+    assert '| xc7s15cpga196-1Q | 1 | 0 | 0 | 0 | 0 |' in text
+    assert 'Counterpart mapping' not in text
+
+
+# ---------------------------------------------------------------------------
 # 8. Real-data tests, skip-if-absent
 
 
