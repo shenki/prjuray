@@ -45,14 +45,25 @@ BIT_PREFIX = bytes([0x00, 0x09, 0x0F, 0xF0, 0x0F, 0xF0, 0x0F, 0xF0,
 # Part-name -> architecture rules (Vivado family naming per
 # generic/python/dies.py ARCH_OF_FAMILY).  Documented fallback: unknown
 # parts report None with a warning rather than guessing.
+# The "a"-prefixed device names (xaau / xazu) are the automotive-grade
+# variants of the aartixuplus / azynquplus part families; the a-prefix
+# 7-series names (xa7a...) stay Series7 via the first rule.  xck2x
+# (xck24 / xck26) carry ARCHITECTURE=zynquplus in parts.txt (the die
+# registry maps that to UltraScalePlus; the published US+ database
+# carries both dies).  Verified against every device of parts.txt:
+# with these rules arch_of_part agrees with dies.ARCH_OF_FAMILY over
+# the ARCHITECTURE column for all of them.
 _PART_PATTERNS = [
     (re.compile(r'^x[acq]7'), 'Series7'),          # xc7a/xc7k/xc7s/xc7z
     (re.compile(r'^xcku\d+p$'), 'UltraScalePlus'),  # Kintex US+ (xcku3p...)
     (re.compile(r'^xcku\d+$'), 'UltraScale'),       # Kintex US  (xcku025...)
+    (re.compile(r'^xck\d+'), 'UltraScalePlus'),     # xck24 / xck26 (see above)
     (re.compile(r'^xcvu\d+p$'), 'UltraScalePlus'),
     (re.compile(r'^xcvu\d+$'), 'UltraScale'),       # Virtex US  (xcvu095...)
     (re.compile(r'^xcau\d+p?$'), 'UltraScalePlus'),  # Artix US+ (all have P)
+    (re.compile(r'^xaau\d+p$'), 'UltraScalePlus'),  # Artix US+ automotive
     (re.compile(r'^xczu\d+'), 'UltraScalePlus'),    # Zynq US+ MPSoC
+    (re.compile(r'^xazu\d+'), 'UltraScalePlus'),    # Zynq US+ MPSoC autom.
     (re.compile(r'^xcu\d+'), 'UltraScalePlus'),     # Alveo (Virtex US+ die)
     (re.compile(r'^xcsu\d+p?$'), 'UltraScalePlus'),  # Spartan US+ (new family)
 ]

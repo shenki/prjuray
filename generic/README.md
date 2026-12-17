@@ -97,6 +97,41 @@ Every design directory gets `run.stats` (wall and CPU seconds, status) and
 rate, successful designs per core hour, the phase split and a histogram of
 failure causes with the time they cost.
 
+### Adding a die
+
+A die enters the flow through the registry: `build/meta/die_groups.json`,
+which `python/die_groups.py` writes by grouping the per-device tile grid
+dumps on their tile-grid signature -- devices that share a die join one
+group (the kintexuplus group already holds xcku3p and xcku5p).  On a
+Vivado machine, for a new device `<dev>` (a device of
+`build/meta/parts.txt`, its canonical part the first in file order):
+
+1. `tcl/dump_tiles.tcl <part> build/meta/tiles/<dev>.tsv`, then rerun
+   `python/die_groups.py build/meta/tiles --out build/meta/die_groups.json`
+   (a device whose signature matches an existing group joins that group --
+   no new die, no new metadata beyond its own tiles file);
+2. `tcl/dump_types.tcl <part> build/meta/types/<dev>.txt` and
+   `tcl/baseline.tcl <part>` in `build/meta/base/<dev>/` (the baseline
+   supplies the frame order of `mkdb.Collector` and `bit2fasm`'s
+   build-tree mode);
+3. the per-architecture primitive dump (`tcl/dump_prims.tcl` ->
+   `build/meta/prims/<arch>.txt`) is shared by the architecture's dies
+   and usually already present.
+
+The die is then a `--die` / `--dies` value everywhere else:
+`run_designs.py`, `dump_connectivity.sh`, `dump_sitetypes.sh`,
+`dump_packagepins.sh`, `export_*.py`, and `mkdb.py --arch <arch> --dies
+<die> [--types <regex>]`.
+
+Example -- ZU7EV (f4pga/prjuray#19; upstream the enablement is a one-line
+Makefile toggle, here it is registry onboarding): the parts.txt devices
+`xczu7ev` (commercial) and `xazu7ev` (the automotive "a"-family naming,
+the published-DB die name); `settings/zynq_usp_7ev.sh` names the part
+xczu7ev-ffvc1156-2-i.  The EV parts add URAM288 sites the current
+registry's dies lack (xazu1eg.tsv holds 0 URAM tiles; part_resources.txt
+lists uram=96 for xczu7ev), so a ZU7EV run is the flow's first URAM288
+exposure.
+
 ### Features
 
 `tcl/dump_features.tcl` dumps, for a routed design, every used PIP, every used

@@ -25,6 +25,15 @@ def test_arch_of_part():
     assert bitinspect.arch_of_part('xcvu440-flga2104-2-i-e') == 'UltraScale'
     assert bitinspect.arch_of_part('xcau10p-ccga211-1-e') == 'UltraScalePlus'
     assert bitinspect.arch_of_part('xcu250-figd2104-2l-e') == 'UltraScalePlus'
+    # Automotive ("a"-family) device names of parts.txt: xazu* Zynq US+
+    # (xazu1eg a test die, xazu7ev the published-DB ZU7EV die --
+    # f4pga/prjuray#19's part), xaau* Artix US+, xck2x Kintex US+;
+    # the a-prefixed 7-series (xa7a*) stays Series7.
+    assert bitinspect.arch_of_part('xazu7ev-ffvc1156-2-i') == 'UltraScalePlus'
+    assert bitinspect.arch_of_part('xazu1eg-sbva484-1-i') == 'UltraScalePlus'
+    assert bitinspect.arch_of_part('xaau7p-fcva289-1-i') == 'UltraScalePlus'
+    assert bitinspect.arch_of_part('xck24-ubva530-2LV-c') == 'UltraScalePlus'
+    assert bitinspect.arch_of_part('xa7a100tfgg484-1I') == 'Series7'
     assert bitinspect.arch_of_part('xcv80-hbga1557-1-rp-v') is None  # Versal
 
 
