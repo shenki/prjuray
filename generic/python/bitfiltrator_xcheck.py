@@ -10,9 +10,10 @@ data (gate G5-bitfiltrator).  This tool compares, per tile type:
 
 (a) LUT INIT positions -- every LUT variant the published DB names:
     the 64-bit 6LUT space in full (named lines are position-checked,
-    unnamed positions are classified), and the named 32-bit 5LUT
-    lines (a 5LUT INIT[i] lives at the 6LUT INIT[i] position, so both
-    variants are checked against the same external table);
+    unnamed positions are classified), and the named 5LUT lines
+    (INIT[30:0] of the 32-bit 5LUT space -- a 5LUT INIT[i] lives at
+    the 6LUT INIT[i] position, so both variants are checked against
+    the same external table);
 (b) FF INIT positions (the base FFINIT=INIT* lines, 16 BELs);
 (c) BRAM content + parity positions (region 1 -- the RAMB18E2_L/U and
     the interleaved RAMB36E2 layouts below);
@@ -43,7 +44,10 @@ data only.  Our DB's ``&`` conjunction names (e.g.
 ``AFF.FFORLATCH=LATCH&SLICE_X0Y0.FFMUXA1.SP.XORIN.OUT1``) are the
 lexicographic-canonical form mkdb has produced since a5ad192 and the
 old published DB carries them identically -- the positional comparison
-skips them (counted, never read as corruption); the comparison is
+skips them, together with the ``@`` conditioned names and the FFMUX /
+OUTMUX mux-tree endpoint lines; each kind is counted under its own
+bucket (``conjunctive`` / ``conditioned`` / ``ffmux`` / ``outmux`` /
+``other``), never read as corruption.  The comparison is
 position-to-position, name-free in both directions.
 
 External reference data: bitfiltrator, (c) 2022 EPFL VLSC, MIT
@@ -56,8 +60,12 @@ Usage::
     bitfiltrator_xcheck.py --bitfiltrator <path> [--db <root>]
         [--die <die>]... [--out <report.md>] [--jobs N]
 
-Exit codes: 0 clean, 1 disagreements, 2 usage errors (the xcheck
-convention).
+Exit codes (the check.py / bitinspect.py convention of this package):
+0 clean, 1 disagreements, 2 usage errors.  Decision path: main() maps
+UsageError -- bad --bitfiltrator / --db paths, an unknown or
+unmappable --die, malformed bitfiltrator resources -- to 2; run()
+returns 1 when any compared point disagrees or is truly missing,
+else 0.
 """
 import argparse
 import collections
@@ -119,7 +127,7 @@ def resources_dir(path):
 
 
 def load_parts_map(res):
-    """parts_all.json -> (part -> (arch, device), device -> arch)."""
+    """parts_all.json -> {part: (arch, device)}."""
     path = os.path.join(res, 'parts_all.json')
     if not os.path.isfile(path):
         raise UsageError(f'bitfiltrator resources without '
@@ -127,7 +135,6 @@ def load_parts_map(res):
     with open(path) as f:
         data = json.load(f)
     part2 = {}
-    dev2arch = {}
     for label, devs in data.items():
         low = label.lower()
         if 'ultrascale+' in low:
@@ -137,10 +144,9 @@ def load_parts_map(res):
         else:
             continue
         for dev, parts in devs.items():
-            dev2arch.setdefault(dev, arch)
             for p in parts:
                 part2[p] = (arch, dev)
-    return part2, dev2arch
+    return part2
 
 
 def device_info(res, dev):
@@ -338,13 +344,36 @@ def _pos(tok):
     return int(mi), int(of)
 
 
+def _name_skip_kind(name, parts):
+    """Which skip bucket a name that is not a single BEL feature
+    position falls in, or None when it splits into exactly 4 parts
+    and carries no ``&`` / ``@`` (so the caller parses it):
+    ``conjunctive`` / ``conditioned`` names, the ``FFMUX*`` /
+    ``OUTMUX*`` mux-tree endpoint lines (which do not split into
+    BEL.site.bel.feature), or ``other``."""
+    if '&' in name:
+        return 'conjunctive'
+    if '@' in name:
+        return 'conditioned'
+    if len(parts) == 4:
+        return None
+    bel = parts[2] if len(parts) > 2 else ''
+    if bel.startswith('FFMUX'):
+        return 'ffmux'
+    if bel.startswith('OUTMUX'):
+        return 'outmux'
+    return 'other'
+
+
 def parse_cle_sites(path, tt):
     """segbits_<cle>.db -> ({site: {(kind, ...): pos}}, skipped
     Counter).  Positional keys: ('6', letter, i) / ('5', letter, i) /
-    ('ff', bel).  Conjunctive ('&') / conditioned ('@') lines and lines
-    that are not a single INIT position are counted, not compared (the
-    bit of a conjunction is a correlation artifact, not a BEL
-    position)."""
+    ('ff', bel).  Names that are not a single BEL feature position
+    are counted, not compared, under the _name_skip_kind buckets:
+    'conjunctive' ('&') / 'conditioned' ('@') names (the bit of a
+    conjunction is a correlation artifact, not a BEL position), the
+    'ffmux' / 'outmux' mux-tree endpoint lines, and 'other' (4-part
+    lines on non-LUT/FF BELs such as CARRY8 / SRST)."""
     sites = collections.defaultdict(dict)
     skipped = collections.Counter()
     for line in open(path):
@@ -353,8 +382,9 @@ def parse_cle_sites(path, tt):
             continue
         name = p[0]
         parts = name.split('.')
-        if len(parts) != 4 or '&' in name or '@' in name:
-            skipped['conjunctive'] += 1
+        kind = _name_skip_kind(name, parts)
+        if kind is not None:
+            skipped[kind] += 1
             continue
         tt0, site, bel, feat = parts
         if tt0 != tt:
@@ -387,7 +417,8 @@ def parse_cle_sites(path, tt):
 
 def parse_bram_sites(path):
     """segbits_bram.1.db -> ({(site, bel): {(parity, group, bit):
-    pos}}, skipped Counter)."""
+    pos}}, skipped Counter; non-position names bucketed by
+    _name_skip_kind, as in parse_cle_sites)."""
     sites = collections.defaultdict(dict)
     skipped = collections.Counter()
     for line in open(path):
@@ -396,8 +427,9 @@ def parse_bram_sites(path):
             continue
         name = p[0]
         parts = name.split('.')
-        if len(parts) != 4 or '&' in name or '@' in name:
-            skipped['conjunctive'] += 1
+        kind = _name_skip_kind(name, parts)
+        if kind is not None:
+            skipped[kind] += 1
             continue
         tt, site, bel, feat = parts
         if tt != 'BRAM':
@@ -827,17 +859,21 @@ def build_report(res, db_root, rows, notes, arch_results):
       'our reading of their two 18-K tables.')
     w('* 5-LUT lines are compared against the published 6-LUT '
       'positions (a 5LUT INIT[i] lives at the 6LUT INIT[i] position '
-      '-- verified over the whole published DB).')
+      '-- verified over every named 5LUT line of the published DB).')
     w('* `&` conjunction names (e.g. '
       '`AFF.FFORLATCH=LATCH&SLICE_X0Y0.FFMUXA1.SP.XORIN.OUT1`) are '
       'the lexicographic-canonical form mkdb produces since a5ad192; '
       'the old published DB carries them identically.  bitfiltrator '
       'publishes positions only, so the comparison is name-free: '
-      'conjunction and conditioned lines are skipped and counted, '
-      'never read as corruption.')
+      'conjunctive (`&`), conditioned (`@`) and FFMUX / OUTMUX '
+      'mux-tree endpoint lines are each skipped and counted under '
+      'their own bucket, never read as corruption.')
     w('* Y_ofst phase: a tile\'s table index is its site Y modulo the '
-      'major-column height (60 CLBs, 24 18-K BRAMs -- UG574); the '
-      'sample tiles of the published DB sit at phase 0/1.')
+      'major-column height (60 CLBs, 24 18-K BRAMs -- UG574).  The '
+      'published DB exercises the CLE rule at phase 0 only (one '
+      'SLICE site per CLE type) and the BRAM rule at phases 0/1; a '
+      'CLE phase bug would surface only if a future database refresh '
+      'adds SLICE sites at other phases.')
     w('')
 
     w('## Verdict\n')
@@ -862,7 +898,7 @@ def run(args, registry=None):
                          'URAY_DB)')
     if args.jobs < 1:
         raise UsageError('--jobs must be >= 1')
-    part2, _dev2arch = load_parts_map(res)
+    part2 = load_parts_map(res)
     if registry is None:
         import dies as dieslib
         registry = list(dieslib.load().values())
@@ -878,6 +914,9 @@ def run(args, registry=None):
     with open(args.out, 'w') as f:
         f.write('\n'.join(out) + '\n')
     print(f'wrote {args.out}', file=sys.stderr)
+    # Exit path (see the module docstring): 1 when any compared
+    # point disagrees or is truly missing, else 0; UsageError, raised
+    # above, is mapped to 2 by main().
     return 1 if (totals['bad'] or totals['missing']) else 0
 
 
@@ -905,7 +944,7 @@ def main(argv=None, registry=None):
         return run(args, registry)
     except UsageError as e:
         print(f'error: {e}', file=sys.stderr)
-        return 2
+        return 2  # usage errors exit 2 (check.py/bitinspect.py)
 
 
 if __name__ == '__main__':

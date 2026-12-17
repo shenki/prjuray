@@ -131,10 +131,14 @@ def synth_db_lines():
         for bel in FF_BELS:
             lines.append(f'{tt}.SLICE_X0Y0.{bel}.FFINIT=INIT0 '
                          f'{fmt(ff_pos(bel))}')
-        # One conjunctive and one non-INIT line: skipped, counted.
+        # One conjunctive, one conditioned-free non-INIT and one
+        # FFMUX / OUTMUX mux-tree line each: skipped, counted under
+        # their own buckets.
         lines.append(f'{tt}.SLICE_X0Y0.AFF.FFORLATCH=LATCH&'
                      'SLICE_X0Y0.FFMUXA1.SP.XORIN.OUT1 08_019')
         lines.append(f'{tt}.SLICE_X0Y0.AFF.CE_ACTIVE=TRUE 14_007')
+        lines.append(f'{tt}.SLICE_X0Y0.FFMUXA1.SP.BYP.OUT1 08_019')
+        lines.append(f'{tt}.SLICE_X0Y0.OUTMUXA.SP.CY.OUT 10_003')
     for site, bel, y in (('RAMB18_X0Y0', 'RAMB18E2_L', 0),
                          ('RAMB18_X0Y1', 'RAMB18E2_U', 1)):
         for g in range(64):
@@ -277,6 +281,12 @@ def test_clean_run(synth, tmp_path):
     assert 'xa7s15: Series7' in text
     # The extra default bit is accounted for.
     assert 'Default bits no published point needed' in text
+    # Skip buckets name themselves truthfully: the '&' conjunction,
+    # the FFMUX / OUTMUX mux-tree lines and the non-INIT line each
+    # get their own count (no line is hidden in a 'conjunctive'
+    # catch-all).
+    assert ('Not comparable (counted): conjunctive 1, ffmux 1, '
+            'other 1, outmux 1') in text
 
 
 def test_disagreement_named_point(synth, tmp_path):
@@ -415,5 +425,10 @@ def test_real_db_gate(tmp_path):
     # (16 LUT INIT[31]/[63] bits per CLE type), 0 missing.
     assert ('| **total** | **76692** | **76628** | **0** | **64** '
             '| **0** |') in text
+    # The skip buckets of CLEL_L's 123 non-position names: 13 '&'
+    # conjunctions + 72 FFMUX + 38 OUTMUX mux-tree lines (the old
+    # report labelled all of them 'conjunctive').
+    assert ('Not comparable (counted): clear-only 1, conjunctive 13, '
+            'ffmux 72, multi-bit 2, other 138, outmux 38') in text
     # The registry-driven mapping of the primary die.
     assert '| xcku3p | xcku3p, xcku5p |' in text
