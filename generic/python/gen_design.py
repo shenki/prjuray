@@ -218,6 +218,8 @@ class Design:
         # route through general interconnect only with long detours and
         # end unroutable: xcau20p gty1 RXRECCLKOUT -> DRPADDR).
         self.gt_pins = set()
+        self.cellrefs = {}  # cell name -> primitive reference
+        self.locked = set()  # cells emitted with a site (LOC set)
         self.ncell = 0
         self.sources = []  # (pin, gx, gy)
         self.sinks = []  # (pin, gx, gy, kind)
@@ -272,6 +274,11 @@ class Design:
 
     def cell(self, ref, site=None, bel=None, props=None, prefix='c'):
         name = self.name(prefix)
+        self.cellrefs[name] = ref
+        if site:
+            # A LOCed cell: a "locked" driver for emit()'s clock buffer
+            # input exclusion (see there).
+            self.locked.add(name)
         props = props or {}
         plist = ' '.join(f'{k} {{{v}}}' for k, v in props.items())
         self.lines.append(
@@ -353,6 +360,14 @@ class Design:
             hard = kind.endswith('_hard')
             if hard:
                 kind = kind[:-len('_hard')]
+            # A sink on a clock buffer data input (BUFG* / BUFH* /
+            # BUFR ... I / I0 / I1): its net must not take a driver from
+            # a locked (LOCed) hard-block output -- see the data path.
+            prot = any(
+                CLOCK_BUF_REFS.match(self.cellrefs.get(p.split('/', 1)[0],
+                                                       ''))
+                and CLOCK_BUF_DATA_IN.match(p.split('/', 1)[1])
+                for p in pins)
             if kind == 'gclock' and (self.gclocks or clocks):
                 drive[rng.choice(self.gclocks or clocks)].extend(pins)
                 continue
@@ -398,14 +413,52 @@ class Design:
                 gt = self.gt_pins and any(p in self.gt_pins for p in pins)
                 if gt:
                     local = [x for x in local or () if x not in self.gt_pins]
+                srcs = allsrc
+                if prot:
+                    # Clock buffer data input: a locked (LOCed) hard
+                    # block output (DSP48E2 / RAMB / GT / ...) on such
+                    # a net is the necessary condition every design
+                    # that hit the UltraScale+ placer's locked-non-CIO-
+                    # to-BUFG DRC sniffer segfault had (Vivado 2025.2,
+                    # HDSGSignal::getTerm null deref; dsp2 pilot seeds
+                    # 3 / 5 / 6 / 11).  It is not a proven sufficient
+                    # one: pilot seeds 7 / 8 / 10 ran to the bitstream
+                    # with such a net (the exact crash geometry is
+                    # decided inside Vivado's rule sniffer, invisible
+                    # from the netlist), so the exclusion removes the
+                    # whole locked-source class instead of any
+                    # narrower subset; no BUFGCE property (IS_CE_-
+                    # INVERTED and friends) is consulted by it.
+                    # Fabric (unLOCed) drivers and constant ties are
+                    # proven fine (pilot seeds 1 / 2 / 4 / 9 ran to
+                    # the bitstream).  The dedicated clock paths are
+                    # untouched: connect() (MMCM / PLL / GT clock
+                    # outputs into global_buffer and friends) and the
+                    # clocks / gclocks pools above never reach this
+                    # filter.
+                    local = [x for x in local or ()
+                             if x.split('/', 1)[0] not in self.locked]
+                    srcs = [s for s in allsrc
+                            if s.split('/', 1)[0] not in self.locked]
+                    if not srcs:
+                        # Every source is a locked macro: fall back to
+                        # a constant (pilot seed 4 ran a const-driven
+                        # BUFGCE input to the bitstream).  Deliberate
+                        # asymmetry with the hard-pin float policy
+                        # above: a floating clock-buffer input is
+                        # untested, a const-driven one is proven --
+                        # and unreachable in real designs, which
+                        # always have fabric sources.
+                        const0.extend(pins)
+                        continue
                 if local and rng.random() < 0.85:
                     drive[rng.choice(local)].extend(pins)
                 else:
-                    src = rng.choice(allsrc)
+                    src = rng.choice(srcs)
                     for _ in range(20 if gt else 0):
                         if src not in self.gt_pins:
                             break
-                        src = rng.choice(allsrc)
+                        src = rng.choice(srcs)
                     if gt and src in self.gt_pins:
                         continue  # (only GT sources: left unconnected)
                     drive[src].extend(pins)
@@ -774,6 +827,17 @@ DIRECT_CLOCKS = re.compile(r'(CLK|^C$|^G$)')
 # Clock buffers: data inputs must come from the clock network.
 CLOCK_BUFFERS = re.compile(r'^(BUFH|BUFHCE|BUFCE_ROW|BUFCE_LEAF|BUFGCE_DIV|'
                            r'BUFGCTRL|BUFGMUX|BUFGCE|BUFG)$')
+# Every clock / global buffer primitive (CLOCK_BUFFERS plus the ones
+# whose I pin only ever takes a dedicated connect() driver today: the
+# emit() exclusion below keys on the primitive, not on the recipe, so
+# a future sink-based instantiation is covered too).
+CLOCK_BUF_REFS = re.compile(
+    r'^(BUFH|BUFHCE|BUFCE_ROW|BUFCE_LEAF|BUFGCE_DIV|BUFGCTRL|BUFGMUX|'
+    r'BUFGCE|BUFG_GT|BUFG_PS|BUFG|BUFR|BUFIO|BUFMR|BUFMRCE)$')
+# Data input pins of the CLOCK_BUF_REFS primitives (I / I0 / I1; the
+# CE / S / IGNORE control pins are not clock-path pins: the pilot's
+# completed seed 9 ran DSP48E2 outputs on BUFGCE CE nets fine).
+CLOCK_BUF_DATA_IN = re.compile(r'^I\d?$')
 # Dedicated cascade connections can only go to a neighbouring block.
 CASCADE_PINS = re.compile(
     r'(CAS|^(AC|BC|PC)(IN|OUT)|^CARRYCASC|^MULTSIGN|^(A|B|P)CIN|^(A|B|P)COUT)')
@@ -1723,6 +1787,8 @@ def recipe_io(d, site, stype):
             i = props.index('IOBDELAY')
             del props[i:i + 2]
     name = d.name('io')
+    d.cellrefs[name] = ref
+    d.locked.add(name)  # pad macro: a locked source for emit()
     d.lines.append(f'nl_iob {name} {site} {mode} {ref} {{{" ".join(stds)}}} '
                    f'{{{" ".join(props)}}}')
     for p in IO_CTRL_PINS.get(ref, ()):
@@ -1952,6 +2018,8 @@ def recipe_native(d, site, ref):
             # them next to their pads).
             sl = d.cell(sref, bsite, None, props)
             io = d.name('io')
+            d.cellrefs[io] = iref
+            d.locked.add(io)  # pad macro: a locked source for emit()
             d.lines.append(f'nl_iob {io} {psite} {mode} {iref} '
                            f'{{{" ".join(IO_SITES[stype][0])}}} {{}}')
             if mode in ('in', 'inout'):
