@@ -51,3 +51,18 @@ to develop a free and open Verilog to bitstream toolchain for these devices.
    registers/ctl1
    registers/bspi
 
+.. toctree::
+   :maxdepth: 2
+   :caption: Documentation Methodology
+
+   methodology/index
+   methodology/tile_grid
+   methodology/bit_database
+   methodology/differential_analysis
+
+.. toctree::
+   :maxdepth: 1
+   :caption: Appendices
+
+   zynq_jtag
+

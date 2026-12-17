@@ -1,0 +1,87 @@
+.. SPDX-License-Identifier: Apache-2.0
+.. Copyright 2020-2026 F4PGA Authors
+
+=========================
+Bit Database (Segbits)
+=========================
+
+The bit database records, for each tile type, which configuration bits belong
+to which named feature.  It is the central documentation artefact and the
+input to downstream tools (nextpnr, VTR, F4PGA flows).
+
+File formats
+============
+
+All files live under ``build/db/<arch>/`` (or an exported ``database/generic/``
+tree).  Bits are named ``<frame>_<bit>`` where *frame* is the minor within the
+region's frame column and *bit* is the offset from the region's first bit.  For
+region ``k > 0`` of a tile, the file name gets a ``.k`` suffix.
+
+segbits_&lt;type&gt;.db
+    One line per feature::
+
+        <TYPE>.<feature> <bit> ... !<bit> ...
+
+    where bare bits are *set* by the feature and ``!``-prefixed bits are
+    *default-clear* bits it requires to be zero.  Example::
+
+        CLB.SLICE_X0.AFF.DMUX.CY 38_00 !38_01
+
+defaults_&lt;type&gt;.db
+    Bits set in every unused instance of the tile type::
+
+        <bit>
+
+segbits_opt_&lt;type&gt;.db
+    Configuration-frame bits that depend on ``BITSTREAM.*`` options
+    (unused pin pulls, config pin pulls, etc.), named
+    ``<TYPE>.BITSTREAM.<option>=<value>``.
+
+registers.db / registers.txt
+    Configuration-register settings: ``<option>=<value> <REG>#<n>:<bit> ...``
+    (register name, n-th write of that register in the bitstream).  Produced
+    by :source:`generic/python/regdb.py`.
+
+tilegrid.json / colmap.json
+    Per-die tile grid and frame-column map (see :doc:`/methodology/tile_grid`).
+
+Documentation model
+===================
+
+A set bit is *documented* when it is a default bit of its tile type, or one of
+the bits of a database feature whose bits all match (set bits set, ``!`` bits
+clear).  Bits in regions shared by several tiles are documented if any owner
+documents them.
+
+ECC bits are frame ECC (recomputed from frame contents) and are **not** part of
+any tile — they are excluded via :func:`generic.python.bitstream.is_ecc_bit`.
+
+Relative bit codes
+==================
+
+Internally, bits are mapped to integer codes via :mod:`generic.python.regionmap`:
+``code = frame * CODE_M + bit_offset`` where ``CODE_M = 1 << 16``.  The
+human-readable name is ``"<frame:02d>_<bit:03d>"``.
+
+Coverage checking
+=================
+
+:source:`generic/python/check.py` verifies a bitstream against the database:
+every set configuration bit must be documented.  It reports *undocumented*
+bits (no feature explains them) and *unowned* bits (not covered by any tile in
+the tile grid).  This is the metric by which database completeness is tracked.
+
+Export
+======
+
+:source:`generic/python/export_db.py` exports the generated database into
+``database/generic/<arch>/`` with ``devices.json`` mapping device/part to
+``{arch, die}``.
+
+See Also
+========
+
+* :doc:`/methodology/index` — methodology overview
+* :doc:`/methodology/tile_grid` — tile grid
+* :doc:`/methodology/differential_analysis` — how the DB is generated
+* :source:`generic/python/mkdb.py`, :source:`generic/python/check.py`
