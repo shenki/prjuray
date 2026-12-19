@@ -151,6 +151,18 @@ class Grid:
                     lo = max(lo, o_hi)
                 elif o_lo >= base:
                     hi = min(hi, o_lo)
+            # The centre window belongs to the centre row's type: a tile
+            # in an INT row of the upper half (e.g. the AMS tile above the
+            # RCLK_AMS_CFGIO row) starts above the centre bits and never
+            # owns them.  Its learnt window reaching down into the centre
+            # window (the old flow's AMS entry at offset 1488 = 1536 - 48:
+            # a presence marker bit of the centre row's option attribution
+            # caught by an overlapping probe region, rel -48) stops at the
+            # first bit above the centre.
+            r = self.rowidx.get(t['gy'])
+            if r is not None and r >= self.rows_per_cr // 2:
+                lo = max(lo, (self.rows_per_cr // 2) * self.bpr +
+                         self.centre)
         if w is not None:
             # The structural part beyond the learnt window stops where the
             # learnt window of another tile of the grid column begins (GT
