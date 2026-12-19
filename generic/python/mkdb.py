@@ -560,24 +560,44 @@ def correlate_packed(PF, PB, emptyv, fnames, bnames):
 
 def write_db(outdir, ttype, k, res):
     suffix = ttype.lower() + (f'.{k}' if k else '')
-    with open(os.path.join(outdir, f'segbits_{suffix}.db'), 'w') as f:
+
+    def atomic(path, lines):
+        # Temp+rename like the cache writer: the destination gets a
+        # fresh inode, so a hardlinked staging tree cannot propagate
+        # the rewrite into its links (INCIDENT-2026-12-19).
+        tmp = f'{path}.{os.getpid()}.tmp'
+        with open(tmp, 'w') as f:
+            f.writelines(lines)
+        os.replace(tmp, path)
+
+    def segbits():
         for feat in sorted(res['feat_bits']):
-            # A bit can be assigned twice (single cover, then pair cover).
+            # A bit can be assigned twice (single cover, then pair
+            # cover).
             bits = sorted(set(res['feat_bits'][feat]),
                           key=lambda b: b.lstrip('!'))
-            f.write(f'{ttype}.{feat} {" ".join(bits)}\n')
-    with open(os.path.join(outdir, f'defaults_{suffix}.db'), 'w') as f:
+            yield f'{ttype}.{feat} {" ".join(bits)}\n'
+
+    def defaults():
         for b in sorted(res['defaults']):
-            f.write(f'{b}\n')
-    with open(os.path.join(outdir, f'counts_{suffix}.txt'), 'w') as f:
+            yield f'{b}\n'
+
+    def counts():
         for feat, n in sorted(res['counts'].items()):
-            f.write(f'{ttype}.{feat} {n}\n')
-    with open(os.path.join(outdir, f'unexplained_{suffix}.txt'), 'w') as f:
+            yield f'{ttype}.{feat} {n}\n'
+
+    def unexplained():
         for b, (left, n, d, amb) in sorted(res['unexplained'].items()):
-            # ambiguous N: N features share the bit's sample pattern (more
-            # samples needed to tell them apart)
-            f.write(f'{b} unexplained {left} of {n} default {d}' +
-                    (f' ambiguous {amb}' if amb else '') + '\n')
+            # ambiguous N: N features share the bit's sample pattern
+            # (more samples needed to tell them apart)
+            yield (f'{b} unexplained {left} of {n} default {d}' +
+                   (f' ambiguous {amb}' if amb else '') + '\n')
+
+    atomic(os.path.join(outdir, f'segbits_{suffix}.db'), segbits())
+    atomic(os.path.join(outdir, f'defaults_{suffix}.db'), defaults())
+    atomic(os.path.join(outdir, f'counts_{suffix}.txt'), counts())
+    atomic(os.path.join(outdir, f'unexplained_{suffix}.txt'),
+           unexplained())
 
 
 _COLLECTORS = {}

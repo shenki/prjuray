@@ -236,3 +236,39 @@ def test_segbits_defaults_grammar_unchanged(tmp_path):
     assert texts['defaults_t.db'] == f'{y}\n'
     assert texts['counts_t.txt'] == f'T.{clr} 6\n'
     assert texts['unexplained_t.txt'] == ''
+
+
+# ------------------------------------------------- atomic write_db
+
+def test_write_db_does_not_propagate_through_hardlinks(tmp_path):
+    """write_db replaces its outputs by temp+rename, so a hardlinked
+    sibling keeps the old content and the destination gets a fresh
+    inode (INCIDENT-2026-12-19 containment: an in-place rewrite used
+    to propagate through every link -- the published checkout shares
+    inodes with hardlink-staged build trees, and one mkdb run rewrote
+    a tracked segbits file through the chain).  Mutant: restoring the
+    plain open(path, 'w') writes rewrites the shared inode and fails
+    both content assertions here."""
+    y = '00_002'
+    clr = 'BELCLR.CLR=1'
+    out = str(tmp_path)
+    res = mkdb.correlate([({}, [y])] * 20 + [({clr}, [])] * 6)
+    mkdb.write_db(out, 'T', 0, res)
+
+    counts = os.path.join(out, 'counts_t.txt')
+    sib = os.path.join(out, 'sibling.txt')
+    os.link(counts, sib)
+    old_ino = os.stat(counts).st_ino
+    old_content = open(sib).read()
+    assert old_content == 'T.%s 6\n' % clr
+
+    # Second write with a different corpus -> different content.
+    res2 = mkdb.correlate([({}, [y])] * 19 + [({clr}, [])] * 7)
+    mkdb.write_db(out, 'T', 0, res2)
+
+    assert open(sib).read() == old_content, "link got the rewrite"
+    new = open(counts).read()
+    assert new == 'T.%s 7\n' % clr, new
+    assert new != old_content
+    assert os.stat(counts).st_ino != old_ino, "rename did not refresh"
+    assert not os.path.exists(counts + '.%d.tmp' % os.getpid())
