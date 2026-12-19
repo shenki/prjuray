@@ -240,6 +240,33 @@ def test_round_trip_unknown_bit(tree, tmp_path, monkeypatch):
     assert npz_bits(npz) == design_bits(design)
 
 
+def test_round_trip_exact_clears_absent_default(tree, tmp_path,
+                                                monkeypatch):
+    """bit2fasm --exact: a default bit the design does not carry (and
+    no feature clears) becomes a clear_bit annotation, so the
+    re-assembly does not materialize it.  Without --exact the
+    re-assembly sets the default (13_000 of the second tile here)."""
+    order = tree['order']
+    sets = {6: [(0, 1)], 13: [(0, 0), (0, 11)]}   # no 33: (0, 0)
+    design = str(tmp_path / 'design.bit')
+    write_frames_bit(design, frames_from_sets(order, sets))
+    fasm = str(tmp_path / 'rt.fasm')
+    run_b2f(['--die', 'testdie', '--bit', design, '--fasm', fasm,
+             '--exact'], monkeypatch)
+    lines = open(fasm).read().splitlines()
+    assert '{clear_bit="0x%08x 0 0"}' % order[33] in lines
+    npz = str(tmp_path / 'rt.npz')
+    run_f2f(['--die', 'testdie', fasm, '--npz', npz, '--sparse'],
+            monkeypatch)
+    assert npz_bits(npz) == design_bits(design)
+    plain = str(tmp_path / 'plain.fasm')
+    run_b2f(['--die', 'testdie', '--bit', design, '--fasm', plain],
+            monkeypatch)
+    run_f2f(['--die', 'testdie', plain, '--npz', npz, '--sparse'],
+            monkeypatch)
+    assert npz_bits(npz) == design_bits(design) | {(order[33], 0, 0)}
+
+
 def test_unknown_bit_annotation_errors(tree, tmp_path, monkeypatch):
     """An unknown_bit annotation naming no tile region is reported
     with the unknown tiles; a malformed unowned_bit is an error."""

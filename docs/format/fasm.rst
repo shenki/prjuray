@@ -311,6 +311,17 @@ no tile region is written with its physical position::
 
 (``0x<frame address> <word> <bit>``).  Assembly sets these bits again,
 so they take part in the round trip.
+
+A bitstream can also lack a bit the assembly would set: the default of
+an unused tile that this design's bitstream does not carry, with no
+feature that clears it.  ``bit2fasm --exact`` assembles its own output,
+compares it with the input and adds one annotation per difference::
+
+    {clear_bit="0x00000200 4 0"}
+
+so that ``fasm2frames`` reproduces the input bit for bit.  The count of
+``clear_bit`` lines measures what the database cannot yet explain as
+features.
 Annotation lines enable nothing; they carry provenance for the
 database's coverage gaps (UltraScale dies carry thousands -- see the
 root README's completeness table).

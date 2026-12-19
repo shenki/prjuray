@@ -226,6 +226,7 @@ class Assembler:
         self.grid = grid
         self.assign = {}    # gid -> {feature label: 1 set / 0 clear}
         self.raw = set()    # (far, word, bit) sidecar layer
+        self.raw_clear = set()  # (far, word, bit) clear_bit annotations
         self.unknown_tiles = []
         self.unknown_features = []
         self.conflicts = []
@@ -467,10 +468,14 @@ class Assembler:
           ``region="<k>"``, the region index within the tile; 0 when
           absent): an undocumented bit of a tile region;
         * ``unowned_bit="0x<far> <word> <bit>"``: a bit in no tile
-          region.
+          region;
+        * ``clear_bit="0x<far> <word> <bit>"``: a bit the assembly of
+          the other lines would set (a default, in practice) that is
+          clear in the disassembled bitstream.
 
-        Both join the raw layer (``add_raw``): set unless a feature
-        clears the bit."""
+        The first two join the raw layer (``add_raw``): set unless a
+        feature clears the bit.  A clear_bit clears a default or raw
+        bit, and loses to a feature that sets it."""
         ann = dict(line.annotations or ())
         if 'unknown_bit' in ann:
             inst, _, bit = ann['unknown_bit'].rpartition('.')
@@ -497,6 +502,17 @@ class Assembler:
                 raise SystemExit('error: malformed annotation '
                                  f'unowned_bit="{ann["unowned_bit"]}"')
             self.add_raw(far, word, bit)
+            self.annotated += 1
+        if 'clear_bit' in ann:
+            p = ann['clear_bit'].split()
+            try:
+                far, word, bit = int(p[0], 16), int(p[1]), int(p[2])
+                if len(p) != 3:
+                    raise ValueError
+            except (ValueError, IndexError):
+                raise SystemExit('error: malformed annotation '
+                                 f'clear_bit="{ann["clear_bit"]}"')
+            self.raw_clear.add((far, word, bit))
             self.annotated += 1
 
     def add_raw(self, far, word, bit):
@@ -619,6 +635,14 @@ class Assembler:
             fr = frames.setdefault(far, np.zeros(wpf, dtype=np.uint32))
             fr[w] |= np.uint32(1 << b)
             raw_n += 1
+        for far, w, b in sorted(self.raw_clear):
+            fi = self.fmap.findex.get(far)
+            g = None if fi is None else (fi * wpf + w) * 32 + b
+            if g is not None and final.get(g, (0, ''))[1] == 'feature' \
+                    and final[g][0]:
+                continue  # a feature that sets the bit wins
+            if far in frames:
+                frames[far][w] &= np.uint32(~(1 << b) & 0xFFFFFFFF)
         if not sparse:
             for far in self.fmap.order:
                 frames.setdefault(far, np.zeros(wpf, dtype=np.uint32))

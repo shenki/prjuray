@@ -75,6 +75,7 @@ import check
 import dbquery
 import designdata as DD
 import dies as dieslib
+import fasmasm
 import fasmnames
 import mkdb
 import muxgroups
@@ -309,6 +310,36 @@ def decode_one(col, db, ids):
                 hidden=col.hidden)
 
 
+def residual_lines(lines, tiles, arch, order, db, grid, ids):
+    """Annotation lines that make the FASM text reassemble to exactly
+    the input's bits.  The lines are assembled as fasm2frames would
+    (defaults included) and compared with the input: a bit the
+    assembly sets that the input has clear becomes a clear_bit
+    annotation -- in practice a default of an unused tile that the
+    design's bitstream does not carry and no feature explains -- and
+    a bit of the input the assembly lacks an unowned_bit one.
+    Returns (lines, cleared count, added count)."""
+    fmap = fasmasm.FrameMap(tiles, arch, order)
+    asm = fasmasm.Assembler(fmap, db, grid)
+    asm.run([l for l in map(fasmnames.parse_line, lines)
+             if l is not None])
+    frames, _rep = asm.frames(sparse=True)
+    far, word, bit = bitstream.set_bits(frames, arch)
+    fi = np.array([fmap.findex[int(f)] for f in far], dtype=np.int64) \
+        if len(far) else np.zeros(0, dtype=np.int64)
+    ours = (fi * fmap.wpf + word.astype(np.int64)) * 32 + \
+        bit.astype(np.int64)
+    ids = np.asarray(ids, dtype=np.int64)
+    out = []
+    extra = np.setdiff1d(ours, ids)
+    lack = np.setdiff1d(ids, ours)
+    for name, gids in (('clear_bit', extra), ('unowned_bit', lack)):
+        for g in gids.tolist():
+            f, w, b = fmap.gid_to_phys(g)
+            out.append(f'{{{name}="0x{f:08x} {w} {b}"}}')
+    return out, len(extra), len(lack)
+
+
 def default_bit_count(col, db, ids):
     """Distinct set bits that EVERY owning region lists as default
     (--skip-defaults accounting: those bits are the tiles' default
@@ -430,6 +461,11 @@ def main():
     ap.add_argument('--muxgroups', default=None, metavar='DIR',
                     help='also check the decoded lines against the '
                          'muxgroup_*.json of DIR (check.py --muxgroups)')
+    ap.add_argument('--exact', action='store_true',
+                    help='add clear_bit / unowned_bit annotations for '
+                         'every bit the FASM text would not reassemble '
+                         'to (fasm2frames then reproduces the input '
+                         'bit for bit); not with --tile-type / --roi')
     args = ap.parse_args()
     roi = [args.roi_x1, args.roi_x2, args.roi_y1, args.roi_y2]
     if any(v is not None for v in roi) and any(v is None for v in roi):
@@ -532,8 +568,7 @@ def main():
             inst = line.partition('.')[0]
             if not keep(inst, grid.type_of(inst)):
                 continue
-            lines.append(fasmnames.escape_name(line) if args.standard
-                         else line)
+            lines.append(line)
         for inst in sorted(res['unknown']):
             if not keep(inst, grid.type_of(inst)):
                 continue
@@ -549,6 +584,23 @@ def main():
             for far, word, bit in res['unowned_bits']:
                 lines.append(
                     f'{{unowned_bit="0x{far:08x} {word} {bit}"}}')
+        if unfiltered and args.exact:
+            # what the lines so far do not reassemble exactly
+            order = col.order if hasattr(col, 'order') else col.df.frames
+            try:
+                extra, ncl, nadd = residual_lines(
+                    lines, tiles, arch, order, db, grid, ids)
+            except SystemExit as e:
+                print(f'{name}: no residual annotations, the decoded '
+                      f'lines do not assemble: {e}', file=sys.stderr)
+            else:
+                lines += extra
+                if ncl or nadd:
+                    report.append(f'residual annotations: clear_bit '
+                                  f'{ncl} unowned_bit {nadd}')
+        if args.standard:
+            lines = [l if l.startswith('{') else fasmnames.escape_name(l)
+                     for l in lines]
         text = '\n'.join(fasmnames.canonical_lines(lines))
         if args.fasm:
             with open(path, 'w') as f:
