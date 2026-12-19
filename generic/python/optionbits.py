@@ -20,13 +20,35 @@ import designdata as DD
 import dies as dieslib
 
 
+def write_opt(outdir, tt, k, res):
+    """segbits_opt_<suffix>.db via temp+rename: the destination gets a
+    fresh inode, so a hardlinked staging tree cannot propagate the
+    rewrite into its links (the mkdb write_db pattern, commit b67c51e;
+    review finding F4).  Returns the path written."""
+    suffix = tt.lower() + (f'.{k}' if k else '')
+    path = os.path.join(outdir, f'segbits_opt_{suffix}.db')
+    tmp = f'{path}.{os.getpid()}.tmp'
+    with open(tmp, 'w') as f:
+        for feat in sorted(res['feat_bits']):
+            bits = sorted(b for b in res['feat_bits'][feat]
+                          if not b.startswith('!'))
+            if bits:
+                f.write(f'{tt}.BITSTREAM.{feat} {" ".join(bits)}\n')
+    os.replace(tmp, path)
+    return path
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--die', required=True)
     ap.add_argument('--dirs', required=True, nargs='+')
+    ap.add_argument('--outdir', default=None,
+                    help='write the opt files here instead of the '
+                         'DB tree (default: <DB>/<arch>)')
     args = ap.parse_args()
     die = dieslib.load()[args.die]
     dbdir = os.path.join(dieslib.DB, die.arch)
+    outdir = args.outdir or dbdir
     tg = json.load(open(os.path.join(dbdir, die.name, 'tilegrid.json')))
     col = BD.Collector(die, tg)
     runs = []
@@ -64,13 +86,7 @@ def main():
             per_type[(tt, k)].append((feats, rb.get(i, [])))
     for (tt, k), samples in per_type.items():
         res = BD.correlate(samples)
-        suffix = tt.lower() + (f'.{k}' if k else '')
-        with open(os.path.join(dbdir, f'segbits_opt_{suffix}.db'), 'w') as f:
-            for feat in sorted(res['feat_bits']):
-                bits = sorted(b for b in res['feat_bits'][feat]
-                              if not b.startswith('!'))
-                if bits:
-                    f.write(f'{tt}.BITSTREAM.{feat} {" ".join(bits)}\n')
+        write_opt(outdir, tt, k, res)
         print(tt, k, 'features', len(res['feat_bits']), 'unexplained',
               len(res['unexplained']))
     unowned = col.unowned(vids)
