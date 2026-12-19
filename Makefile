@@ -58,7 +58,7 @@ tools:
 
 # Run tests of code.
 # ------------------------
-TEST_EXCLUDE = $(foreach x,$(ALL_EXCLUDE) docs fuzzers minitests experiments,--ignore $(x))
+TEST_EXCLUDE = $(foreach x,$(ALL_EXCLUDE) docs fuzzers minitests experiments generic/speedtools,--ignore $(x))
 
 test: test-py test-cpp
 	@true
