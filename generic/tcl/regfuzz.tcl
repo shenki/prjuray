@@ -50,6 +50,17 @@ close $fp
 set defaults [dict create]
 dict for {p vals} $opts { dict set defaults $p [get_property $p $design] }
 
+# Reset semantics (live-experimented, 2026-12-19): get_property reads
+# '' for a never-set property, set_property with an empty value errors,
+# and reset_property EMPTIES the property -- bitgen then writes with the
+# tool's true defaults without updating the design.  The old reset loop
+# (set-to-captured-default) therefore failed silently for every option
+# (captures were empty) and each pair-set option stuck at its value for
+# the session (observed: BPI_1ST_READ_CYCLE stuck at 4 in 151 of 154
+# isolation runs).  reset_property-all is the correct isolation reset;
+# with empty captured defaults every value of every option becomes a
+# pair (the default-value run acts as the negative control).
+
 # Combination guards bitgen rejects, shared by both modes.
 proc apply_guards {design opts} {
     if {[dict exists $opts BITSTREAM.STARTUP.STARTUPCLK] && [get_property BITSTREAM.STARTUP.STARTUPCLK $design] eq "USERCLK"} {
@@ -85,8 +96,9 @@ if {$mode eq "isolate"} {
     foreach pr $pairs {
         if {$i % $sn == $si} {
             lassign $pr p v
-            # Start from the defaults, then change ONLY this pair.
-            dict for {q w} $defaults { catch {set_property $q $w $design} }
+            # Empty every option: bitgen writes true defaults, and the
+            # pair below is the ONLY deviation.
+            dict for {q w} $defaults { catch {reset_property $q $design} }
             catch {set_property $p $v $design}
             apply_guards $design $opts
             set base r_[sanitize $p]_[sanitize $v]
@@ -101,8 +113,8 @@ if {$mode eq "isolate"} {
     }
 } else {
     for {set i 0} {$i < $count} {incr i} {
-        # Start from the defaults, then randomise a random subset.
-        dict for {p v} $defaults { catch {set_property $p $v $design} }
+        # Empty every option, then randomise a random subset.
+        dict for {p v} $defaults { catch {reset_property $p $design} }
         dict for {p vals} $opts {
             if {rand() < 0.4} {
                 set v [lindex $vals [expr {int(rand() * [llength $vals])}]]

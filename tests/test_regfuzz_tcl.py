@@ -5,17 +5,26 @@
 Vivado.
 
 Runs the real TCL under tclsh with stubbed Vivado commands over a fake
-BITSTREAM.* option world (five options, including one the script's own
+BITSTREAM.* option world (six options, including one the script's own
 format-changing exclusion regex must drop and one single-value option the
-llength filter must drop).  The isolation mode writes one run per
-(option, value != default) pair with every other option restored to its
-default -- the clean single-option attribution input for optionbits.py.
+llength filter must drop).  The stub mirrors the live-experimented
+semantics of 2026-12-19: a never-set property reads '' (empty), set
+with an empty value errors, reset_property empties the property, and
+write_bitstream does NOT materialise or update design properties (bitgen
+uses the tool's true defaults for unset ones).  The isolation mode
+empties every option per pair (reset_property), so EVERY (option,
+value) pairs -- the default-value run acts as the negative control --
+and unset options record as empty values: the clean single-option
+attribution input for optionbits.py.
 
-Covered: (a) isolate writes exactly one .bit/.opts pair per non-default
-(option, value), names sanitized (dots/slashes/dashes -> underscores),
-each .opts carrying every option and each .bit's recorded state showing
-at most one deviation from the defaults (defaults restored between runs,
-no bleed-over); (b) the two combination guards fire in isolate mode
+Covered: (a) isolate writes exactly one .bit/.opts pair per (option,
+value), names sanitized (dots/slashes/dashes -> underscores), each .opts
+carrying every option and each .bit's recorded state showing exactly the
+pair's deviation (empty values = bitgen defaults; no bleed-over between
+runs -- the stickiness regression: the old set-to-captured-default reset
+captured empties, its set-to-empty failed silently and options stuck at
+their first pair value for the session); (b) the two combination guards
+fire in isolate mode
 exactly as in random mode: STARTUPCLK=USERCLK is forced back to CCLK
 (the recorded state shows CCLK), and SPI_BUSWIDTH=NONE leaves
 SPI_32BIT_ADDR reset to its default; (c) sharding: i/n splits the sorted
@@ -47,11 +56,20 @@ TCL = os.path.join(REPO, 'generic', 'tcl', 'regfuzz.tcl')
 # Pairs the script should isolate for the fake world (sorted):
 #   SPI_32BIT_ADDR YES, SPI_BUSWIDTH NONE, SPI_BUSWIDTH x1,
 #   SPI_FALL_EDGE TRUE, STARTUPCLK USERCLK (guard-forced to CCLK).
+# Pairs the script should isolate for the fake world (sorted).  A
+# never-set property reads '' in Vivado, so the captured "default" is
+# empty and EVERY value pairs -- including the default-value run, which
+# acts as the negative control (the live run's 154 pairs are exactly
+# this: all values of all surviving options).
 PAIRS = [
+    ('BITSTREAM.CONFIG.SPI_32BIT_ADDR', 'NO'),
     ('BITSTREAM.CONFIG.SPI_32BIT_ADDR', 'YES'),
     ('BITSTREAM.CONFIG.SPI_BUSWIDTH', 'NONE'),
     ('BITSTREAM.CONFIG.SPI_BUSWIDTH', 'x1'),
+    ('BITSTREAM.CONFIG.SPI_BUSWIDTH', 'x4'),
+    ('BITSTREAM.CONFIG.SPI_FALL_EDGE', 'FALSE'),
     ('BITSTREAM.CONFIG.SPI_FALL_EDGE', 'TRUE'),
+    ('BITSTREAM.STARTUP.STARTUPCLK', 'CCLK'),
     ('BITSTREAM.STARTUP.STARTUPCLK', 'USERCLK'),
 ]
 DEFS = {
@@ -84,11 +102,13 @@ array set ::PROPS {}
 
 proc get_property {p {d design}} {
     if {[info exists ::PROPS($p)]} { return $::PROPS($p) }
-    if {[dict exists $::DEFS $p]} { return [dict get $::DEFS $p] }
     return ""
 }
 proc set_property {args} {
     if {[lindex $args 0] eq "SEVERITY"} { return }
+    if {[lindex $args 1] eq ""} {
+        error "ERROR: [Vivado 12-xxx] invalid empty value for [lindex $args 0]"
+    }
     set ::PROPS([lindex $args 0]) [lindex $args 1]
     return
 }
@@ -122,8 +142,11 @@ proc route_design {} { return }
 proc get_drc_checks {} { return [list DRC1 DRC2] }
 
 # write_bitstream records the current world (one "prop=value" line per
-# fuzzed option) so the tests can assert the per-run state; ::WBFAIL is
-# a glob matched against the file tail to simulate a rejected write.
+# fuzzed option; never-set properties record as EMPTY values -- the live
+# experiment of 2026-12-19 proved a write does NOT materialise or update
+# design properties, and bitgen uses the tool's true defaults for unset
+# ones).  ::WBFAIL is a glob matched against the file tail to simulate a
+# rejected write.
 set ::WBFAIL ""
 proc write_bitstream {args} {
     set f [lindex $args end]
@@ -203,8 +226,10 @@ def state(tmp_path, opts_name):
 
 
 def deviations(st):
+    # An EMPTY recorded value means "never set" -- bitgen writes the
+    # tool's true defaults for those, so they are not deviations.
     return {k: v for k, v in st.items()
-            if k in DEFS and v != DEFS[k]}
+            if k in DEFS and v != '' and v != DEFS[k]}
 
 
 @pytest.mark.skipif(shutil.which('tclsh') is None,
@@ -219,6 +244,9 @@ def test_isolate_one_run_per_pair(tmp_path):
     want = ['r_%s_%s.opts' % (p.replace('.', '_'), v.replace('.', '_'))
             for p, v in PAIRS]
     assert names == sorted(want), names
+    pair_of = {'r_%s_%s.opts' % (p.replace('.', '_'),
+                                 v.replace('.', '_')): (p, v)
+               for p, v in PAIRS}
     for name in names:
         assert (tmp_path / (name[:-5] + '.bit')).exists()
         lines = (tmp_path / name).read_text().splitlines()
@@ -228,18 +256,47 @@ def test_isolate_one_run_per_pair(tmp_path):
         assert not any('DONE.PIPE' in p for p in props)
         st = state(tmp_path, name)
         dev = deviations(st)
-        if 'USERCLK' in name:
-            # guard forced STARTUPCLK back to CCLK: zero deviations
+        if name.startswith('r_BITSTREAM_STARTUP'):
+            # the guard forces STARTUPCLK back to CCLK whatever the
+            # pair value: zero deviations
             assert dev == {}, (name, st)
         else:
-            assert len(dev) == 1, (name, dev)
-        if 'SPI_BUSWIDTH_NONE' in name:
-            # guard left SPI_32BIT_ADDR at its default
-            assert st['BITSTREAM.CONFIG.SPI_32BIT_ADDR'] == 'NO'
+            p, v = pair_of[name]
+            want_dev = {} if v == DEFS[p] else {p: v}
+            # (an empty recorded value means "never set" -- bitgen
+            # writes true defaults for it, e.g. the guard's reset of
+            # SPI_32BIT_ADDR on the NONE pair)
+            assert dev == want_dev, (name, dev, want_dev)
 
 
 @pytest.mark.skipif(shutil.which('tclsh') is None,
                     reason='tclsh not installed')
+def test_isolate_no_stick_between_pairs(tmp_path):
+    """No option may stick at an earlier pair's value.  The old reset
+    loop (set-to-captured-default) captured '' for never-set properties
+    (Vivado reads unset as empty), its set-to-empty errored, the catch
+    swallowed it, and every pair-set option stuck for the session
+    (observed live: BPI_1ST_READ_CYCLE stuck at 4 in 151 of 154 runs).
+    The reset is now reset_property-all, which empties every option so
+    bitgen writes true defaults and the pair is the only deviation.
+    Discriminator: the LAST pair's file (USERCLK) must show every
+    earlier option EMPTY -- under the mutant it carries the stuck
+    SPI_BUSWIDTH=x1 / SPI_FALL_EDGE=TRUE.  Mutant: restoring the
+    set-to-defaults reset loop fails this test (and the main test's
+    USERCLK dev=={} assertion)."""
+    proc = run_case(tmp_path, 'isolate')
+    assert proc.returncode == 0, proc.stderr
+    # The LAST pair's file (USERCLK, sorted index 8): every earlier
+    # option must be EMPTY (reset), not stuck at its pair value.  Under
+    # the mutant the file carries SPI_BUSWIDTH=x4 / SPI_FALL_EDGE=TRUE.
+    st = state(tmp_path, 'r_BITSTREAM_STARTUP_STARTUPCLK_USERCLK.opts')
+    assert st['BITSTREAM.CONFIG.SPI_BUSWIDTH'] == '', st
+    assert st['BITSTREAM.CONFIG.SPI_FALL_EDGE'] == '', st
+    assert st['BITSTREAM.CONFIG.SPI_32BIT_ADDR'] == '', st
+    # the guard fired: STARTUPCLK forced back to its default
+    assert st['BITSTREAM.STARTUP.STARTUPCLK'] == 'CCLK', st
+
+
 def test_isolate_shard_partition(tmp_path):
     """(c) round-robin shards are pairwise disjoint and cover all pairs,
     with the expected sorted-index assignment."""
@@ -319,7 +376,10 @@ def test_random_mode_unchanged(tmp_path):
         assert opts.exists() and bit.exists(), i
         for line in opts.read_text().splitlines():
             parts = line.split()
-            assert len(parts) == 2, line
+            # A value can be empty: the guard's reset_property empties
+            # SPI_32BIT_ADDR (81/300 files in the live seed-7 round) and
+            # never-set options read back as '' in Vivado.
+            assert len(parts) in (1, 2), line
             assert parts[0] in SURVIVING, line
     # options.txt sidecar still written
     assert (tmp_path / 'options.txt').exists()
