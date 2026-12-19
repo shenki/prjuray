@@ -230,6 +230,7 @@ class Assembler:
         self.unknown_features = []
         self.conflicts = []
         self.noops = 0
+        self.annotated = 0  # unknown_bit / unowned_bit annotation bits
         self.resolved = []  # original feature-line texts (mux input)
         self.site_warnings = []
         self.partial = 0    # shared bits default for SOME owners only
@@ -455,7 +456,48 @@ class Assembler:
                 if ttype is not None:
                     self.site_check(inst, ttype, tail, site_inventory)
             self.resolve(line)
+            self.resolve_annotations(line)
         return self
+
+    def resolve_annotations(self, line):
+        """The bits a disassembly could not name, carried as
+        annotations so that the round trip loses nothing:
+
+        * ``unknown_bit="<tile>.<frame>_<bit>"`` (optionally with
+          ``region="<k>"``, the region index within the tile; 0 when
+          absent): an undocumented bit of a tile region;
+        * ``unowned_bit="0x<far> <word> <bit>"``: a bit in no tile
+          region.
+
+        Both join the raw layer (``add_raw``): set unless a feature
+        clears the bit."""
+        ann = dict(line.annotations or ())
+        if 'unknown_bit' in ann:
+            inst, _, bit = ann['unknown_bit'].rpartition('.')
+            regs = self.fmap.tile_regions.get(inst)
+            try:
+                k = int(ann.get('region', 0))
+                if not regs or not is_bit_name(bit) or k < 0:
+                    raise IndexError
+                i = regs[k]
+            except (ValueError, IndexError):
+                self.unknown_tiles.append(
+                    f'{{unknown_bit="{ann["unknown_bit"]}"}}')
+            else:
+                gid = self.fmap.code_to_gid(i, regionmap.name_code(bit))
+                self.add_raw(*self.fmap.gid_to_phys(gid))
+                self.annotated += 1
+        if 'unowned_bit' in ann:
+            p = ann['unowned_bit'].split()
+            try:
+                far, word, bit = int(p[0], 16), int(p[1]), int(p[2])
+                if len(p) != 3:
+                    raise ValueError
+            except (ValueError, IndexError):
+                raise SystemExit('error: malformed annotation '
+                                 f'unowned_bit="{ann["unowned_bit"]}"')
+            self.add_raw(far, word, bit)
+            self.annotated += 1
 
     def add_raw(self, far, word, bit):
         """Add a required-bits sidecar bit (the defaults-like layer

@@ -161,6 +161,8 @@ class PublishedCollector:
             self.tile_regions[r[0]].append(i)
         self.rmap = regionmap.RegionMap(self.regions, wpf * 32)
         self.hidden = 0
+        self.order = [int(f) for f in order]
+        self.wpf = wpf
 
     def unowned(self, ids, owned=None):
         if owned is None:
@@ -285,9 +287,24 @@ def decode_one(col, db, ids):
     """check.check_ids with the per-instance unknown granularity (the
     refactor bit2fasm needs; check.py's default path is untouched)."""
     fasm = []
+    detail = {}
     unowned, unknown = check.check_ids(col, db, ids, fasm,
-                                       unknown_instance=True)
+                                       unknown_instance=True,
+                                       detail=detail)
+    # the physical position of every set bit in no tile region (a
+    # lossless disassembly carries them; the unowned / tileless-row
+    # counts of the summary are unchanged)
+    if hasattr(col, 'order'):
+        order, wpf = col.order, col.wpf
+    else:
+        order, wpf = col.df.frames, col.df.wpf
+    unowned_bits = []
+    for gid in detail['unowned_ids'].tolist():
+        cell, bit = divmod(gid, 32)
+        fi, word = divmod(cell, wpf)
+        unowned_bits.append((int(order[fi]), word, bit))
     return dict(fasm=fasm, unowned=unowned, unknown=unknown,
+                unknown_k=detail['unknown_k'], unowned_bits=unowned_bits,
                 nbits=check.check_ids.undocumented_bits,
                 hidden=col.hidden)
 
@@ -461,6 +478,7 @@ def main():
     info = functools.partial(
         print, file=sys.stderr if args.fasm is None else sys.stdout)
     to_stdout = args.fasm is None
+    unfiltered = args.tile_type is None and args.roi_x1 is None
     rc = 0
     for (name, ids, col), path in zip(jobs, paths):
         res = decode_one(col, db, ids)
@@ -520,7 +538,17 @@ def main():
             if not keep(inst, grid.type_of(inst)):
                 continue
             for bit in sorted(res['unknown'][inst]):
-                lines.append(f'{{unknown_bit="{inst}.{bit}"}}')
+                # the region index within the tile is named when it is
+                # not the first (block RAM tiles have two regions)
+                for k in sorted(res['unknown_k'][(inst, bit)]):
+                    lines.append(
+                        f'{{unknown_bit="{inst}.{bit}"}}' if k == 0 else
+                        f'{{unknown_bit="{inst}.{bit}", region="{k}"}}')
+        if unfiltered:
+            # bits in no tile region have no tile to filter by
+            for far, word, bit in res['unowned_bits']:
+                lines.append(
+                    f'{{unowned_bit="0x{far:08x} {word} {bit}"}}')
         text = '\n'.join(fasmnames.canonical_lines(lines))
         if args.fasm:
             with open(path, 'w') as f:

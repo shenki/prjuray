@@ -307,13 +307,17 @@ def col_region_keys(col):
     return col._region_keys
 
 
-def check_ids(col, db, ids, fasm=None, unknown_instance=False):
+def check_ids(col, db, ids, fasm=None, unknown_instance=False, detail=None):
     """Returns (unowned bit count, {key: Counter(bit -> count)}).
     If fasm is a list, decoded "<tile>.<feature>" lines are appended.
     Vectorised; same results (and Counter order) as check_ids_ref.
     unknown_instance keys the Counters by tile INSTANCE
     (col.regions[r][0]) instead of tile type -- bit2fasm's annotation
     granularity; without it (check.py's default path) nothing changes.
+    If detail is a dict it receives what a lossless disassembly needs:
+    'unknown_k' maps (tile instance, bit name) to the region indices
+    within the tile that hold the undocumented bit, and 'unowned_ids'
+    is the array of set bit ids in no tile region.
     """
     rm = col.rmap
     pos, reg, code = rm.pairs(ids)
@@ -340,7 +344,14 @@ def check_ids(col, db, ids, fasm=None, unknown_instance=False):
     for r, b in zip(reg[bad].tolist(), rm.names(code[bad])):
         unknown[col.regions[r][key]][b] += 1
     check_ids.undocumented_bits = len(np.unique(pos[bad]))
-    return col.unowned(ids, rm.owned(ids, pos)), unknown
+    owned = rm.owned(ids, pos)
+    if detail is not None:
+        uk = detail.setdefault('unknown_k', {})
+        for r, b in zip(reg[bad].tolist(), rm.names(code[bad])):
+            uk.setdefault((col.regions[r][0], b), set()).add(
+                keys[kidx_of[r]][1])
+        detail['unowned_ids'] = np.asarray(ids, dtype=np.int64)[~owned]
+    return col.unowned(ids, owned), unknown
 
 
 def check_ids_ref(col, db, ids, fasm=None):

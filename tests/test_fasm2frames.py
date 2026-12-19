@@ -218,13 +218,14 @@ def test_round_trip_identity(tree, tmp_path, monkeypatch):
     assert npz_bits(npz) == design_bits(design)
 
 
-def test_round_trip_unknown_bit_lossy(tree, tmp_path, monkeypatch):
-    """The documented-lossy case: an undocumented design bit decodes
-    to an unknown_bit annotation (provenance), and the re-assembly
-    reproduces everything EXCEPT that bit -- the FASM text carries
-    design features, the database's coverage gaps are the only loss."""
+def test_round_trip_unknown_bit(tree, tmp_path, monkeypatch):
+    """An undocumented design bit decodes to an unknown_bit annotation
+    and a bit outside every tile region to an unowned_bit annotation;
+    the re-assembly sets both again, so the round trip is exact even
+    where the database has gaps."""
     order = tree['order']
-    sets = {6: [(0, 1)], 13: [(0, 0), (0, 5), (0, 11)], 33: [(0, 0)]}
+    sets = {6: [(0, 1), (90, 3)], 13: [(0, 0), (0, 5), (0, 11)],
+            33: [(0, 0)]}
     design = str(tmp_path / 'design.bit')
     write_frames_bit(design, frames_from_sets(order, sets))
     fasm = str(tmp_path / 'rt.fasm')
@@ -232,12 +233,26 @@ def test_round_trip_unknown_bit_lossy(tree, tmp_path, monkeypatch):
             monkeypatch)
     lines = open(fasm).read().splitlines()
     assert '{unknown_bit="CLEL_L_X0Y0.13_005"}' in lines
+    assert '{unowned_bit="0x%08x 90 3"}' % order[6] in lines
     npz = str(tmp_path / 'rt.npz')
     run_f2f(['--die', 'testdie', fasm, '--npz', npz, '--sparse'],
             monkeypatch)
-    got = npz_bits(npz)
-    want = design_bits(design) - {(order[13], 0, 5)}
-    assert got == want
+    assert npz_bits(npz) == design_bits(design)
+
+
+def test_unknown_bit_annotation_errors(tree, tmp_path, monkeypatch):
+    """An unknown_bit annotation naming no tile region is reported
+    with the unknown tiles; a malformed unowned_bit is an error."""
+    fasm = write_fasm(tmp_path, ['{unknown_bit="NOPE_X9Y9.13_005"}'])
+    with pytest.raises(SystemExit):
+        run_f2f(['--die', 'testdie', fasm, '--sparse'], monkeypatch)
+    fasm = write_fasm(tmp_path, [
+        '{unknown_bit="CLEL_L_X0Y0.13_005", region="7"}'])
+    with pytest.raises(SystemExit):
+        run_f2f(['--die', 'testdie', fasm, '--sparse'], monkeypatch)
+    fasm = write_fasm(tmp_path, ['{unowned_bit="zz 1"}'])
+    with pytest.raises(SystemExit):
+        run_f2f(['--die', 'testdie', fasm, '--sparse'], monkeypatch)
 
 
 def test_unknown_batch_error(tree, tmp_path, monkeypatch):

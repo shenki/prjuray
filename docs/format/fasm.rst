@@ -301,7 +301,16 @@ its owning tile instance)::
     {unknown_bit="CLEL_L_X0Y0.13_005"}
 
 (``<tile instance>.<frame>_<bit>``, the ``<frame>_<bit>`` names being
-the region-relative bit names of :mod:`generic.python.regionmap`).
+the region-relative bit names of :mod:`generic.python.regionmap`).  A
+tile with more than one region (block RAM: routing and contents) names
+the region index when it is not the first, and a set bit that lies in
+no tile region is written with its physical position::
+
+    {unknown_bit="BRAM_X5Y10.03_120", region="1"}
+    {unowned_bit="0x00000107 90 3"}
+
+(``0x<frame address> <word> <bit>``).  Assembly sets these bits again,
+so they take part in the round trip.
 Annotation lines enable nothing; they carry provenance for the
 database's coverage gaps (UltraScale dies carry thousands -- see the
 root README's completeness table).
@@ -389,9 +398,8 @@ assembler implements, in resolution order:
 
 Round-trip identity (frames -> FASM -> frames, bit-exact) is the
 acceptance property; its unit-level proof is
-:source:`tests/test_fasm2frames.py` (the documented-lossy case is the
-unknown-bit annotation: an undocumented design bit carries provenance
-in the FASM text and is the only thing re-assembly cannot reproduce).
+:source:`tests/test_fasm2frames.py` (undocumented and unowned bits
+ride along as annotations, so gaps in the database do not break it).
 
 Reserved vocabulary: empty tile types
 =====================================

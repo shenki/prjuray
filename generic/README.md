@@ -1071,8 +1071,9 @@ override; `--no-required` disables).
 
 Pilot gates (Vivado machine, spec 6.2): **G5-1** fresh-bitstream
 disassembly; **G5-2** corpus round-trip frames -> FASM -> frames
-bit-exact (the unit-level half lands in `tests/test_fasm2frames.py`,
-including the documented-lossy unknown-bit case); **G5-3**
+bit-exact (the unit-level half lands in `tests/test_fasm2frames.py`;
+undocumented and unowned bits are carried as `unknown_bit` /
+`unowned_bit` annotations and set again by `fasm2frames`); **G5-3**
 baseline/required_features (`fasm2frames --baseline
 <baseline_crc.bit>` with zero design features: residual 0);
 **G5-4** defaults materialization census (`--census`: exact
