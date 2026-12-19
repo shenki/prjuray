@@ -28,9 +28,10 @@
 //     per-bit options, ACTIVE (a tied bit drives its pin; fasm.cc
 //     write_const_pins precedent), default FALSE = untied.
 //   * *_LEVEL features (RSTA_LEVEL..CARRYIN_CARRYIN_LEVEL) are
-//     placement-derived observations of the SAME pin inversion
-//     IS_*_INVERTED captures — exposed with their DB domain {0,1},
-//     INERT (no second datapath effect; flagged for the rung-6 audit).
+//     observations of the pin polarity as placed (inverter-BEL or
+//     routed net); the configurable part is IS_*_INVERTED, consumed
+//     at the pin — exposed with their DB domain {0,1}, INERT (no
+//     second datapath effect; flagged for the rung-6 audit).
 //   * EN_SCAN is exposed-but-inert, default "NO_SCAN" — FLAGGED:
 //     unexercised beyond NO_SCAN (corpora gap; the DB does not name it,
 //     param2feature.DB_UNNAMED_PAIRS).  din{3,13,23}_VCC are legal

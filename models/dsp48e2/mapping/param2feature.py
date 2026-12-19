@@ -349,11 +349,12 @@ def option_name(family, feature):
 #     GND}; domain TRUE/FALSE): ACTIVE configuration — a tied bit drives
 #     its pin regardless of the routed value (fasm.cc write_const_pins
 #     precedent); default FALSE = untied.
-#   - reset/carry-in LEVEL observations (domain 0/1): INERT — they
-#     re-name the pin inversion IS_*_INVERTED already captures (two
-#     spellings of one physical inverter-BEL), so a second datapath
-#     effect would double-count; exposed with the DB domain, no effect
-#     when set (flagged in REPORT.md for the rung-6 audit).
+#   - reset/carry-in LEVEL observations (domain 0/1): INERT — an
+#     observation of the pin polarity as placed (inverter-BEL or
+#     routed net); the configurable part is IS_*_INVERTED, consumed
+#     at the pin, so a second datapath effect would double-count;
+#     exposed with the DB domain, no effect when set (flagged in
+#     REPORT.md for the rung-6 audit).
 # EN_SCAN is exposed-but-inert (DB_UNNAMED_PAIRS: always NO_SCAN in the
 # corpora — a generator gap, not a DB gap).
 LOW_OPTIONS = {}

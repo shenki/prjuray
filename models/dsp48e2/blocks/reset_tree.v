@@ -9,10 +9,11 @@
 //
 // IS_*_INVERTED are options consumed here — never `~` on a port: the
 // site realises them as inverter-BEL site-pips (*.SP.D.O features).
-// *_LEVEL features are placement-derived observations of the SAME pin
-// inversion (two spellings of one physical inverter), so they are
-// exposed with their DB domain but carry no second datapath effect
-// (flagged for the rung-6 audit — REPORT.md Stage 2).
+// *_LEVEL features are observations of the pin polarity as placed
+// (inverter-BEL or routed net); the configurable part is
+// IS_*_INVERTED, consumed here at the pin, so LEVEL carries no
+// second datapath effect (flagged for the rung-6 audit — REPORT.md
+// Stage 2).
 //
 // Floating-pin ties follow the 2020.1 reference: data pins tie z->1
 // elsewhere; every control/reset/CE pin here ties z->0.  CEINMODE is
