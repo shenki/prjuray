@@ -251,6 +251,7 @@ def cmd_strip(args):
     out = []
     i = 0
     n = len(words)
+    last_reg = None
     while i < n:
         h = int(words[i])
         i += 1
@@ -274,11 +275,19 @@ def cmd_strip(args):
         out.extend(int(w) for w in words[i:i + cnt])
         i += cnt
     arr = np.array(out, dtype='>u4')
+    new_body = arr.tobytes() + body[len(body) // 4 * 4:]
+    # A .bit container ends its header with 'e' and the 4-byte length of
+    # everything after it: keep that length true for the shorter stream.
+    from bitinspect import parse_container  # bitinspect imports crc
+    fields, payload = parse_container(data)
+    if fields:
+        hdr = len(data) - len(payload)
+        new_len = len(payload) - len(body) + len(new_body)
+        head = (data[:hdr - 4] + new_len.to_bytes(4, 'big')
+                + data[hdr:sync + 4])
     with open(args.out, 'wb') as f:
         f.write(head)
-        f.write(arr.tobytes())
-        if len(body) % 4:
-            f.write(body[len(body) // 4 * 4:])
+        f.write(new_body)
     print(f'wrote {args.out} ({len(out)} words, CRC writes removed)')
     return 0
 

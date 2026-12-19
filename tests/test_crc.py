@@ -149,3 +149,20 @@ def test_type2_inherits_address():
     ]
     got = [(reg, val) for _i, reg, val in iter_write_words(words)]
     assert got == [(REG_FDRI, 0xAAAAAAAA), (REG_FDRI, 0x55555555)]
+
+def test_strip_keeps_container_length_true(synthetic_bit, tmp_path):
+    """strip removes the CRC writes and rewrites the 'e' length, so the
+    result is still a readable .bit container."""
+    import crc
+    import bitinspect
+    path, (words, crc1, crc2, _frames) = synthetic_bit()
+    out = str(tmp_path / 'nocrc.bit')
+    assert crc.main(['strip', path, '--out', out]) == 0
+    fields, payload = bitinspect.parse_container(open(out, 'rb').read())
+    orig_fields, orig_payload = bitinspect.parse_container(
+        open(path, 'rb').read())
+    assert fields['part'] == orig_fields['part']
+    # two CRC writes (header + value each) are gone
+    assert len(orig_payload) - len(payload) == 2 * 2 * 4
+    _f, stripped, _p = bitinspect.read_bitstream(out)
+    assert not any(reg == REG_CRC for _i, reg, _w in iter_write_words(stripped))
