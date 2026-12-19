@@ -199,8 +199,11 @@ def test_fasm_exact_set(tree, design_bit, tmp_path, monkeypatch,
 def test_stdout_default(tree, design_bit, monkeypatch, capsys):
     """Without --fasm the canonical text goes to stdout."""
     run_main(['--die', 'testdie', '--bit', design_bit], monkeypatch)
-    out = capsys.readouterr().out
-    assert '\n'.join(BASE_FASM) + '\n' in out
+    cap = capsys.readouterr()
+    # stdout is the FASM text alone (a redirect is a readable FASM
+    # file); the summary line goes to stderr
+    assert cap.out == '\n'.join(BASE_FASM) + '\n'
+    assert 'undocumented 1' in cap.err
 
 
 def test_skip_defaults(tree, design_bit, tmp_path, monkeypatch):

@@ -62,6 +62,7 @@ input/database errors.
 """
 import argparse
 import collections
+import functools
 import json
 import os
 import re
@@ -455,6 +456,10 @@ def main():
     paths = fasm_targets(args.fasm, [n for n, _i, _c in jobs], single) \
         if args.fasm else [None] * len(jobs)
     report = []
+    # Without --fasm the FASM text goes to stdout: keep it to the text
+    # alone, so that a redirect yields a readable FASM file.
+    info = functools.partial(
+        print, file=sys.stderr if args.fasm is None else sys.stdout)
     to_stdout = args.fasm is None
     rc = 0
     for (name, ids, col), path in zip(jobs, paths):
@@ -467,7 +472,7 @@ def main():
                    f'undocumented {n_undoc} bits {res["nbits"]} '
                    f'baseline_in_tileless_rows {res["hidden"]}'
                    + (f' default_bits {nd}' if args.skip_defaults else ''))
-        print(summary)
+        info(summary)
         viol = muxgroups.check_fasm(res['fasm'], mux) if mux \
             else []
         if viol:
@@ -477,11 +482,11 @@ def main():
             # expected).  The count and the first violations go to
             # stdout, the full list to the report.
             rc = 1
-            print(f'{name}: {len(viol)} mux group violation(s)')
+            info(f'{name}: {len(viol)} mux group violation(s)')
             for v in viol[:10]:
-                print(f'  {v}')
+                info(f'  {v}')
             if len(viol) > 10:
-                print(f'  ... {len(viol) - 10} more')
+                info(f'  ... {len(viol) - 10} more')
         # The report's numbers stay unfiltered (check.py equivalence);
         # the filters shape the emitted lines only.
         by_type = unknown_by_type(col, res['unknown'])

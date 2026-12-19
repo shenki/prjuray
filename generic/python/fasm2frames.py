@@ -67,6 +67,7 @@ feature conflicts, and input/database errors.
 """
 import argparse
 import collections
+import functools
 import json
 import os
 import sys
@@ -218,6 +219,10 @@ def main():
         for far, w, b in fasmasm.load_required_bits(raw_path):
             asm.add_raw(far, w, b)
 
+    # Without --frm/--npz the frames go to stdout: keep it to the frames
+    # alone, so that a redirect yields a readable .frm file.
+    info = functools.partial(
+        print, file=sys.stderr if not (args.frm or args.npz) else sys.stdout)
     report = []
     rc = 0
     # resolution errors first (batched), then the mux gate
@@ -227,13 +232,13 @@ def main():
         if mux else []
     if viol:
         rc = 1
-        print(f'{die_name}: {len(viol)} mux group violation(s)')
+        info(f'{die_name}: {len(viol)} mux group violation(s)')
         for v in viol[:10]:
-            print(f'  {v}')
+            info(f'  {v}')
         if len(viol) > 10:
-            print(f'  ... {len(viol) - 10} more')
+            info(f'  ... {len(viol) - 10} more')
     for w in asm.site_warnings:
-        print(w)
+        info(w)
     if rc == 0:
         frames, rep = asm.frames(sparse=args.sparse)
         summary = (f'{die_name}: frames {rep["frames"]} '
@@ -242,7 +247,7 @@ def main():
                    f'cleared {rep["bits_cleared"]} defaults '
                    f'{rep["defaults"]} raw {rep["raw"]} noops '
                    f'{rep["noops"]} dropped {dropped}')
-        print(summary)
+        info(summary)
         # per tile type (distinct feature labels; cleared assignments)
         by_type = collections.defaultdict(collections.Counter)
         labels = collections.defaultdict(set)
@@ -288,7 +293,7 @@ def main():
                        'written as-is (tileless-row baseline bits '
                        'can only come from the sidecar); e.g. '
                        f'{ex}')
-            print(unowned)
+            info(unowned)
             report.append(unowned)
         if rep['defaults_partial']:
             partial = (f'{die_name}: {rep["defaults_partial"]} shared '
@@ -296,7 +301,7 @@ def main():
                        'every-owner blocks them while disassembly '
                        'documents them (any-owner): the G5-2 watch '
                        'item on DB refreshes')
-            print(partial)
+            info(partial)
             report.append(partial)
         if asm.site_warnings:
             report.append('site-key warnings:')
@@ -307,7 +312,7 @@ def main():
             line = (f'baseline {args.baseline}: {res["n_base"]} bits, '
                     f'covered {res["n_covered"]}, residual '
                     f'{res["n_residual"]}')
-            print(line)
+            info(line)
             report.append('== baseline coverage (G5-3)')
             report.append(line)
             for f_, w_, b_ in res['residual'][:20]:
@@ -318,15 +323,15 @@ def main():
             rows, (miss, extra) = asm.census(frames)
             line = (f'census: missing {miss} extra {extra} '
                     '(pass: 0/0)')
-            print(line)
+            info(line)
             report.append('== defaults census (G5-4)')
             report.append(line)
             bad = [r for r in rows if r[6] or r[7]]
             for r in bad[:10]:
-                print(f'  census mismatch: region {r[0]} {r[1]} '
+                info(f'  census mismatch: region {r[0]} {r[1]} '
                       f'{r[2]} k={r[3]} missing {r[6]} extra {r[7]}')
             if len(bad) > 10:
-                print(f'  ... {len(bad) - 10} more')
+                info(f'  ... {len(bad) - 10} more')
             # the G5-4 evidence table: every region, machine-readable
             report.append('# region instance type k expected present '
                           'missing extra pass')

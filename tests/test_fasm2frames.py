@@ -174,6 +174,22 @@ def test_assembly_exact_bits(tree, tmp_path, monkeypatch, capsys):
         capsys.readouterr().out
 
 
+def test_stdout_is_frm_only(tree, tmp_path, monkeypatch, capsys):
+    """Without --frm/--npz stdout carries the .frm text alone (a
+    redirect is a readable .frm file); the summary goes to stderr."""
+    fasm = write_fasm(tmp_path, [
+        'CLEL_L_X0Y0.SLICE_X0Y0.FFMUXB1.SP.BYP.OUT1'])
+    rc = run_f2f(['--die', 'testdie', fasm, '--sparse'], monkeypatch)
+    assert rc == 0
+    cap = capsys.readouterr()
+    assert cap.out
+    for line in cap.out.splitlines():
+        addr, _, words = line.partition(' ')
+        int(addr, 16)
+        assert all(int(w, 16) >= 0 for w in words.split(','))
+    assert 'testdie: frames' in cap.err
+
+
 def test_round_trip_identity(tree, tmp_path, monkeypatch):
     """Spec 6-V1, the frames half: frames -> FASM (bit2fasm) -> frames
     (fasm2frames) is bit-exact on the synthetic tree.  The design
@@ -482,7 +498,8 @@ def test_defaults_partial_watch(shared_db, tmp_path, monkeypatch,
     assert rc == 0
     line = ('2 shared bit(s) default for some owners only'
             ' -- every-owner blocks them')
-    assert line in capsys.readouterr().out
+    # no --frm/--npz: the frames own stdout, the summary is on stderr
+    assert line in capsys.readouterr().err
     assert line in open(rep).read()
     # a feature that re-materializes the bit takes it out of the
     # loss class (F0 sets physical 48: partial drops to 1)
@@ -490,7 +507,7 @@ def test_defaults_partial_watch(shared_db, tmp_path, monkeypatch,
     run_f2f(['--db', shared_db, '--die', 'testdie', '--arch', ARCH,
              fasm, '--sparse'], monkeypatch)
     assert '1 shared bit(s) default for some owners only' in \
-        capsys.readouterr().out
+        capsys.readouterr().err
 
 
 # ------------------------------------------------- required/sidecar
