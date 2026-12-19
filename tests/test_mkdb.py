@@ -350,3 +350,85 @@ def test_samples_thinning_is_order_independent(monkeypatch):
     total = sum(len(v) for v in kept_ab.values())
     assert 0 < total < 20, total          # thinning really happened
     assert _kept(c_ab, 'sample_codes') == kept_ab
+
+
+# ------------------------------------------------- merge mode (3b)
+
+_RES0 = {'samples': 3, 'empty': 1, 'nfeat': 2,
+         'feat_bits': {'X0Y0.BEL.A=1': ['01_001', '!01_002'],
+                       'X0Y0.BEL.B=0': ['02_010']},
+         'defaults': {'03_001'},
+         'counts': {'X0Y0.BEL.A=1': 2, 'X0Y0.BEL.B=0': 3},
+         'unexplained': {'04_001': (1, 4, 'False', None)}}
+
+
+def test_merge_identity_bytes(tmp_path):
+    """Merging an EMPTY corpus result leaves every file byte-identical
+    -- the plan's identity gate at unit level (round trip through
+    write_db -> load_existing -> merge -> write_db)."""
+    mkdb.write_db(str(tmp_path), 'T', 0, _RES0)
+    files = sorted(os.listdir(tmp_path))
+    before = {n: open(os.path.join(str(tmp_path), n), 'rb').read()
+              for n in files}
+    existing = mkdb.load_existing(str(tmp_path), 'T', 0)
+    assert existing is not None
+    assert existing['feat_bits'] == _RES0['feat_bits']
+    assert existing['defaults'] == _RES0['defaults']
+    assert existing['counts'] == _RES0['counts']
+    assert existing['unexplained'] == _RES0['unexplained']
+    empty_res = {'samples': 0, 'empty': 0, 'nfeat': 0,
+                 'feat_bits': {}, 'defaults': set(), 'counts': {},
+                 'unexplained': {}}
+    out, conflicts = mkdb.merge_results(existing, empty_res)
+    assert conflicts == []
+    mkdb.write_db(str(tmp_path), 'T', 0, out)
+    after = {n: open(os.path.join(str(tmp_path), n), 'rb').read()
+             for n in files}
+    assert before == after
+
+
+def test_load_existing_absent_or_empty(tmp_path):
+    assert mkdb.load_existing(str(tmp_path), 'T', 0) is None
+    open(os.path.join(str(tmp_path), 'segbits_t.db'), 'w').close()
+    assert mkdb.load_existing(str(tmp_path), 'T', 0) is None
+
+
+def test_merge_results_rule_table():
+    """The approved rule table: carry published (monotonicity), append
+    new-only, identical carries, DIFFERENT bit sets conflict and keep
+    published (never union); companions per MERGE-DESIGN."""
+    existing = {
+        'feat_bits': {'A.BEL.F=1': ['01_001', '01_002'],
+                      'A.BEL.G=0': ['02_010']},
+        'defaults': {'03_001'},
+        'counts': {'A.BEL.F=1': 5, 'A.BEL.G=0': 3},
+        'unexplained': {'04_001': (2, 9, 'False', None)},
+    }
+    res = {
+        'samples': 10, 'empty': 4, 'nfeat': 3,
+        'feat_bits': {'A.BEL.F=1': ['01_002', '01_003'],   # conflict
+                      'A.BEL.G=0': ['02_010'],              # identical
+                      'A.BEL.H=2': ['03_001', '05_001']},  # new + collides
+        'defaults': {'03_002'},
+        'counts': {'A.BEL.H=2': 7, 'A.BEL.F=1': 99},
+        'unexplained': {'04_002': (1, 5, 'True', None),
+                        '04_001': (7, 7, 'True', None)},
+    }
+    out, conflicts = mkdb.merge_results(existing, res)
+    # feature rules
+    assert out['feat_bits']['A.BEL.F=1'] == ['01_001', '01_002']
+    assert out['feat_bits']['A.BEL.G=0'] == ['02_010']
+    assert out['feat_bits']['A.BEL.H=2'] == ['03_001', '05_001']
+    assert len(conflicts) == 2
+    assert any('A.BEL.F=1' in c and 'published' in c for c in conflicts)
+    assert any('defaults-vs-features' in c for c in conflicts)
+    # companions: counts carry/append, shared keep published;
+    # defaults union; unexplained carry + append, shared keep published
+    assert out['counts'] == {'A.BEL.F=1': 5, 'A.BEL.G=0': 3,
+                             'A.BEL.H=2': 7}
+    assert out['defaults'] == {'03_001', '03_002'}
+    assert out['unexplained']['04_001'] == (2, 9, 'False', None)
+    assert out['unexplained']['04_002'] == (1, 5, 'True', None)
+    # inputs are not mutated
+    assert existing['feat_bits']['A.BEL.F=1'] == ['01_001', '01_002']
+    assert res['feat_bits']['A.BEL.F=1'] == ['01_002', '01_003']

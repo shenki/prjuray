@@ -637,6 +637,97 @@ def write_db(outdir, ttype, k, res):
            unexplained())
 
 
+def load_existing(outdir, ttype, k):
+    """The current database files of one (type, region) as merge inputs
+    (MERGE-DESIGN, Stage 3a): parsed segbits/defaults/counts/
+    unexplained.  None when the segbits file is absent or empty -- the
+    caller then takes the plain-write path."""
+    suffix = ttype.lower() + (f'.{k}' if k else '')
+    base = os.path.join(outdir, f'{suffix}')
+    seg = os.path.join(outdir, f'segbits_{suffix}.db')
+    if not os.path.exists(seg) or os.path.getsize(seg) == 0:
+        return None
+    out = {'feat_bits': {}, 'defaults': set(), 'counts': {},
+           'unexplained': {}}
+    pre = ttype + '.'
+    for line in open(seg):
+        parts = line.split()
+        if len(parts) < 2 or not parts[0].startswith(pre):
+            continue
+        out['feat_bits'][parts[0][len(pre):]] = parts[1:]
+    for line in open(os.path.join(outdir, f'defaults_{suffix}.db')):
+        b = line.strip()
+        if b:
+            out['defaults'].add(b)
+    for line in open(os.path.join(outdir, f'counts_{suffix}.txt')):
+        parts = line.split()
+        if len(parts) == 2 and parts[0].startswith(pre):
+            out['counts'][parts[0][len(pre):]] = int(parts[1])
+    for line in open(os.path.join(outdir,
+                                  f'unexplained_{suffix}.txt')):
+        parts = line.split()
+        # 'BIT unexplained L of N default D [ambiguous A]':
+        # 0:BIT 1:unexplained 2:L 3:of 4:N 5:default 6:D 7:ambiguous 8:A
+        if len(parts) >= 7 and parts[1] == 'unexplained':
+            amb = int(parts[8]) if len(parts) >= 9 else None
+            out['unexplained'][parts[0]] = (int(parts[2]), int(parts[4]),
+                                            parts[6], amb)
+    return out
+
+
+def merge_results(existing, res):
+    """The MERGE-DESIGN rule table (approved 2026-12-19): the feature
+    name is the merge key, bits are values.
+
+    in published only -> carry verbatim (monotonicity: zero published
+    bits lost); in new only -> append; both with identical bit sets ->
+    carry the published spelling; both with DIFFERENT sets -> CONFLICT:
+    keep published, list in the returned conflicts (never silently
+    resolved; union rejected -- it would over-claim coverage).
+
+    Companions: counts carry published + append new-only (shared keep
+    published -- informational); defaults union (a published-default
+    bit appearing as a new feature bit is a semantic collision ->
+    listed, default kept); unexplained carry published tuples + append
+    new ones not present (deduped).
+
+    Returns (merged_res, conflicts)."""
+    conflicts = []
+    pub = existing['feat_bits']
+    merged = dict(pub)
+    for feat, nbits in res['feat_bits'].items():
+        if feat not in merged:
+            merged[feat] = nbits
+        elif sorted(set(merged[feat])) != sorted(set(nbits)):
+            conflicts.append(
+                f'CONFLICT {feat}: kept published {len(merged[feat])} '
+                f'bits, new corpus has {len(nbits)} (published-only '
+                f'{len(set(merged[feat]) - set(nbits))}, new-only '
+                f'{len(set(nbits) - set(merged[feat]))})')
+    counts = dict(existing['counts'])
+    for feat, n in res['counts'].items():
+        counts.setdefault(feat, n)
+    dset = set(existing['defaults']) | set(res['defaults'])
+    feat_bits_new = set()
+    for bits in res['feat_bits'].values():
+        feat_bits_new.update(bits)
+    collision = set(existing['defaults']) & feat_bits_new
+    if collision:
+        conflicts.append(
+            f'CONFLICT defaults-vs-features: {len(collision)} published '
+            f'default bit(s) appear as feature bits in the new corpus '
+            f'(default kept): {sorted(collision)[:8]}')
+    unex = dict(existing['unexplained'])
+    for bit, tup in res['unexplained'].items():
+        unex.setdefault(bit, tup)
+    out = dict(res)
+    out['feat_bits'] = merged
+    out['defaults'] = dset
+    out['counts'] = counts
+    out['unexplained'] = unex
+    return out, conflicts
+
+
 _COLLECTORS = {}
 
 
@@ -930,7 +1021,8 @@ def _rare_samples(designs, tt, k, have):
 def _type_task(task):
     """Worker: gathers the selected samples of one (tile type, region) from
     the design caches, correlates them and writes the database files."""
-    outdir, (tt, k), designs, sel_used, sel_empty, split_dir = task
+    outdir, (tt, k), designs, sel_used, sel_empty, split_dir, \
+        merge = task
     t0 = time.time()
     if RARE_KEEP and len(sel_used) < sum(d[1] for d in designs):
         sel_used = sel_used + _rare_samples(designs, tt, k, set(sel_used))
@@ -996,9 +1088,9 @@ def _type_task(task):
         peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
         return (tt, k), ('split', sdir, [(i, nB, nparts)
                                          for i in range(nparts)]), \
-            None, peak, time.time() - t0
+            None, peak, time.time() - t0, []
     res = correlate_packed(PF, PB, emptyv, fnames, bnames)
-    return _written(outdir, tt, k, res, t0)
+    return _written(outdir, tt, k, res, t0, merge=merge)
 
 
 def split_parts(nF, nB, S):
@@ -1057,28 +1149,38 @@ def _pairs_task(item):
 def _finish_task(item):
     """Worker: database files of a split task from its bits() parts and
     pair covers."""
-    outdir, (tt, k), sdir, parts, pairs = item
+    outdir, (tt, k), sdir, parts, pairs, merge = item
     t0 = time.time()
     c = _load_split(sdir)
     res = c.finish(parts, pairs)
     del c
     shutil.rmtree(sdir, ignore_errors=True)
-    return _written(outdir, tt, k, res, t0)
+    return _written(outdir, tt, k, res, t0, merge=merge)
 
 
-def _written(outdir, tt, k, res, t0):
-    """Writes the database files of a result; the task's report."""
+def _written(outdir, tt, k, res, t0, merge=False):
+    """Writes the database files of a result; the task's report.  In
+    merge mode (--merge-into) the result is merged into the existing
+    files of this (type, region) per MERGE-DESIGN before writing; the
+    conflict list returns with the report."""
+    conflicts = []
+    if merge:
+        existing = load_existing(outdir, tt, k)
+        if existing is not None:
+            res, conflicts = merge_results(existing, res)
     write_db(outdir, tt, k, res)
     nexp = len(res['unexplained'])
     summary = dict(samples=res['samples'], empty=res['empty'],
                    features=len(res['feat_bits']),
-                   defaults=len(res['defaults']), unexplained=nexp)
+                   defaults=len(res['defaults']), unexplained=nexp,
+                   conflicts=len(conflicts))
     line = (f'{tt}.{k}: samples {res["samples"]} empty {res["empty"]} '
             f'feat {res["nfeat"]} with-bits {len(res["feat_bits"])} '
-            f'defaults {len(res["defaults"])} unexplained {nexp}')
+            f'defaults {len(res["defaults"])} unexplained {nexp}' +
+            (f' conflicts {len(conflicts)}' if merge else ''))
     # Peak memory of this worker process (one task per process).
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
-    return (tt, k), summary, line, peak, time.time() - t0
+    return (tt, k), summary, line, peak, time.time() - t0, conflicts
 
 
 # Phase 2 task reuse: <outdir>/.mkdb_tasks/<type>[.k].json records the
@@ -1107,15 +1209,22 @@ def _code_digest():
 
 def _task_digest(task, max_samples):
     import hashlib
-    _, key, designs, su, se, _ = task
+    outdir, key, designs, su, se, _split_dir, merge = task
     h = hashlib.blake2b(digest_size=16)
     h.update(repr((TASK_RECORD_VERSION, _code_digest(), key,
-                   max_samples)).encode())
+                   max_samples, bool(merge))).encode())
     for _, nu, ne, dg in designs:
         h.update(f'{nu} {ne} {dg};'.encode())
     h.update(np.asarray(su, dtype=np.int64).tobytes())
     h.update(b'|')
     h.update(np.asarray(se, dtype=np.int64).tobytes())
+    if merge:
+        # In merge mode the existing database files ARE inputs: hash
+        # them so a change to the published files invalidates the
+        # reuse record (and so toggling --merge-into does).
+        for p in _task_files(outdir, key):
+            if os.path.exists(p):
+                h.update(_file_hash(p).encode())
     return h.hexdigest()
 
 
@@ -1188,6 +1297,11 @@ def main():
     ap.add_argument('--cache', default=None,
                     help='per design sample cache (default: '
                     '<db>/<arch>/cache)')
+    ap.add_argument('--merge-into', action='store_true',
+                    help='merge each result into the existing database '
+                         'files of the output tree instead of replacing '
+                         'them (keep-published-on-conflict; conflicts '
+                         'listed in merge_conflicts.txt)')
     args = ap.parse_args()
     import time
     from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -1244,7 +1358,7 @@ def main():
             print(f'# {key[0]}.{key[1]}: used samples {nu} (kept {len(su)}), '
                   f'empty {ne} (kept {len(se)})', flush=True)
         tasks.append((outdir, key, designs, su, se,
-                      os.path.join(cache, 'split')))
+                      os.path.join(cache, 'split'), args.merge_into))
     # Phase 2: one task per (tile type, region), largest first.  A task
     # whose inputs are those of the task that wrote its current database
     # files (same digest, files unchanged) is not run again.
@@ -1263,6 +1377,7 @@ def main():
         print(f'# {len(tasks) - len(todo)} of {len(tasks)} tasks reused '
               '(inputs unchanged)', flush=True)
     tasks = todo
+    conflicts_all = []
     t0 = time.time()
     # One task per process: a task's peak memory is returned to the system
     # when it ends (and measured).
@@ -1278,7 +1393,8 @@ def main():
             kind, key = futs.pop(done)
             el = time.time() - t0
             if kind == 'type':
-                key, summary, line, peak, dt = done.result()
+                key, summary, line, peak, dt, conf = done.result()
+                conflicts_all.extend(conf)
                 if isinstance(summary, tuple):
                     _, sdir, ranges = summary
                     parts[key] = [sdir, len(ranges), {}]
@@ -1315,7 +1431,8 @@ def main():
                             ('pairs', (key, i))
                     if not chunks:
                         futs[ex.submit(_finish_task, (
-                            outdir, key, p[0], allparts, {}))] = \
+                            outdir, key, p[0], allparts, {},
+                            args.merge_into))] = \
                             ('finish', key)
                 continue
             elif kind == 'pairs':
@@ -1330,11 +1447,13 @@ def main():
                       f'elapsed {el:.0f} s', flush=True)
                 if pr['done'] == pr['n']:
                     futs[ex.submit(_finish_task, (
-                        outdir, key, p[0], p[3], pr['res']))] = \
+                        outdir, key, p[0], p[3], pr['res'],
+                        args.merge_into))] = \
                         ('finish', key)
                 continue
             else:
-                key, summary, line, peak, dt = done.result()
+                key, summary, line, peak, dt, conf = done.result()
+                conflicts_all.extend(conf)
             results[key] = (summary, line)
             _save_task_record(outdir, key, digests[key], summary, line)
             ndone += 1
@@ -1348,6 +1467,18 @@ def main():
         print(line, flush=True)
     json.dump(summary, open(os.path.join(outdir, 'summary.json'), 'w'),
               indent=1)
+    if args.merge_into:
+        cpath = os.path.join(outdir, 'merge_conflicts.txt')
+        if conflicts_all:
+            with open(cpath, 'w') as f:
+                for c in conflicts_all:
+                    f.write(c + '\n')
+            print(f'# merge conflicts: {len(conflicts_all)} listed in '
+                  f'merge_conflicts.txt', flush=True)
+        else:
+            if os.path.exists(cpath):
+                os.remove(cpath)
+            print('# merge conflicts: 0', flush=True)
 
 
 if __name__ == '__main__':
