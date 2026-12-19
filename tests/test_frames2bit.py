@@ -172,14 +172,15 @@ def test_crc_mode_packet_sequence(tmp_path):
     out = str(tmp_path / 'o.bit')
     write5(out, 'crc')
     fr = frames5()
-    zeros = [0] * WPF
     e = expect_prefix(IDCODE, bulk=False)
     for k, far in enumerate(ORDER5):
         e.append(W(2, *fr[far]))
         e.append(W(1, far))
         e.append(C())
         if k == 2 or k == len(ORDER5) - 1:
-            e.append(W(2, *zeros))
+            # the run-end duplicate repeats the frame: a zero frame
+            # here would clear a run-end frame that carries data
+            e.append(W(2, *fr[far]))
             e.append(W(1, far))
             e.append(C())
             if k != len(ORDER5) - 1:
@@ -392,7 +393,8 @@ def tree_npz(tree, tmp_path, name='design_bits.npz'):
 def test_cli_tree_mode_npz(tree, tmp_path, capsys):
     npz, masked, order = tree_npz(tree, tmp_path)
     out = str(tmp_path / 'out.bit')
-    rc = f2b.main(['--die', 'testdie', '--npz', npz, '-o', out])
+    rc = f2b.main(['--die', 'testdie', '--npz', npz, '-o', out,
+                   '--mode', 'crc'])
     assert rc == 0
     assert 'testdie: wrote' in capsys.readouterr().out
     # the design defaults to the input file's stem
@@ -400,8 +402,10 @@ def test_cli_tree_mode_npz(tree, tmp_path, capsys):
     assert b'design_bits;UserID=0XFFFFFFFF' in data
     _idcode, frames2, order2 = bitstream.frames_explicit(out, ARCH)
     assert order2 == order
+    # the ECC words are recomputed by default: compare the data bits
+    mask = bitstream.ecc_mask(ARCH)
     for far, want in masked.items():
-        assert np.array_equal(frames2[far], want)
+        assert np.array_equal(frames2[far] & ~mask, want)
 
 
 def test_cli_tree_mode_bulk_and_headers(tree, tmp_path):
@@ -434,7 +438,7 @@ def test_cli_tree_mode_bulk_and_headers(tree, tmp_path):
     rframes = bitstream.frames_sequential(out, ARCH, order)
     assert set(rframes) == set(masked)
     for far in masked:
-        assert np.array_equal(rframes[far], masked[far])
+        assert np.array_equal(rframes[far] & ~mask, masked[far])
 
 
 def test_cli_missing_input(tree, tmp_path):
@@ -533,11 +537,40 @@ def test_cli_published_mode(pubdb, tmp_path):
     out = str(tmp_path / 'o.bit')
     rc = f2b.main(['--db', pubdb, '--die', 'testdie', '--arch', ARCH,
                    '--idcode', '0x04a63093', '--part', PART,
-                   '--frm', str(frm), '-o', out])
+                   '--frm', str(frm), '-o', out, '--mode', 'crc'])
     assert rc == 0
     _idcode, frames2, order2 = bitstream.frames_explicit(out, ARCH)
     assert order2 == [0x100, 0x101, 0x102]
     assert int(frames2[0x101][0]) == 2
+
+
+def test_cli_defaults_bulk_with_ecc(pubdb, tmp_path):
+    """The defaults: the bulk layout (what Vivado writes by default)
+    with the frame ECC recomputed; --no-crc is refused with the crc
+    layout, which enables the per-frame check."""
+    frm = tmp_path / 'in.frm'
+    w = [0] * WPF
+    w[0] = 5
+    frm.write_text('0x%08X ' % 0x101
+                   + ','.join('0x%08X' % v for v in w) + '\n')
+    out = str(tmp_path / 'o.bit')
+    base = ['--db', pubdb, '--die', 'testdie', '--arch', ARCH,
+            '--idcode', '0x04a63093', '--part', PART,
+            '--frm', str(frm), '-o', out]
+    assert f2b.main(base) == 0
+    rframes = bitstream.frames_sequential(out, ARCH,
+                                          [0x100, 0x101, 0x102])
+    got = np.array(rframes[0x101], dtype=np.uint32)
+    assert int(got[0]) == 5
+    want = np.array(w, dtype=np.uint32)
+    f2b.apply_ecc(want)
+    assert np.array_equal(got, want) and int(want[45]) != 0
+    assert f2b.main(base + ['--no-ecc']) == 0
+    rframes = bitstream.frames_sequential(out, ARCH,
+                                          [0x100, 0x101, 0x102])
+    assert int(rframes[0x101][45]) == 0
+    with pytest.raises(SystemExit):
+        f2b.main(base + ['--mode', 'crc', '--no-crc'])
 
 
 def test_cli_published_requires_idcode_and_part(pubdb, tmp_path):

@@ -31,15 +31,15 @@ written (missing frames zero-fill), because a configuration bitstream
 must carry every frame.  Two packet layouts are emitted, both
 byte-reproduced from the Vivado baselines in build/meta/base:
 
-  --mode crc (default)  the per-frame-checkpoint layout of
+  --mode crc            the per-frame-checkpoint layout of
                         baseline_crc.bit: FDRI/FAR/CRC triplets in
-                        device frame order, a zero duplicate frame at
+                        device frame order, the last frame repeated at
                         every run end (a run ends where the frame
                         order's block/half/row fields change -- the
                         frames_sequential padding rule), a CMD=WCFG
                         re-arm between runs, and the tail's
                         NULL/MASK/CTL1/CRC block.
-  --mode bulk           the layout of baseline.bit: one long FDRI
+  --mode bulk (default) the layout of baseline.bit: one long FDRI
                         write (Type-1 header with count 0 + Type-2)
                         over the frame order with two zero padding
                         frames per run change and two at the end, one
@@ -83,10 +83,10 @@ Limitations (honest ones):
   own IDCODE (0x04a62093 vs 0x04a63093); writing for a KU5P part with
   --die xcku3p needs --idcode 0x04a62093 to match Vivado's xcku5p
   output (Vivado itself imports the KU5P evaluation boards as xcku3p).
-* The run-end duplicate frames are zero, as in every observed Vivado
-  output (the run-end frames of real designs are zero too -- verified
-  on a non-empty xcku5p stream and on prjxray's per-frame-CRC test
-  bitstream -- so the duplicate never overwrites configuration data).
+* The run-end duplicate frames repeat the run's last frame.  In every
+  observed Vivado output that frame and its duplicate are zero, but
+  the database places features there (block RAM contents among them),
+  so a zero duplicate could clear configuration data.
 * Published-DB mode writes the region-frame order of the tilegrid, not
   the full device order; a full device-order stream (bit2fasm's
   published-DB reader input) must come from build-tree mode.
@@ -594,11 +594,16 @@ def write_bit(path, frames, arch, order, idcode, part,
             s.write(REG_FAR, [far])
             s.checkpoint()
             if k in ends or k == last:
-                # the run-end duplicate: a zero frame at the same FAR
-                # (zero in every observed Vivado output), then -- when
-                # another run follows -- the WCFG re-arm and the next
-                # run's explicit FAR
-                s.write(REG_FDRI, zeros)
+                # the run-end duplicate: the frame again at the same
+                # FAR, then -- when another run follows -- the WCFG
+                # re-arm and the next run's explicit FAR.  Vivado's
+                # duplicates are zero because its run-end frames are;
+                # repeating the frame's own content is the same stream
+                # then, and loses nothing when the frame carries data
+                # (block RAM contents, the last column of a row),
+                # whether the device takes the duplicate as a write or
+                # as a flush of the frame before it.
+                s.write(REG_FDRI, frame_words(far))
                 s.write(REG_FAR, [far])
                 s.checkpoint()
                 if k != last:
@@ -651,16 +656,22 @@ def main(argv=None):
                     help='prjxray .frm input (one line per frame)')
     ap.add_argument('-o', '--out', required=True, metavar='FILE',
                     help='the .bit to write')
-    ap.add_argument('--mode', default='crc', choices=('crc', 'bulk'),
-                    help='packet layout: per-frame CRC checkpoints '
-                         '(default, baseline_crc.bit shape) or the '
-                         'bulk long-FDRI stream (baseline.bit shape)')
+    ap.add_argument('--mode', default='bulk', choices=('crc', 'bulk'),
+                    help='packet layout: the bulk long-FDRI stream '
+                         '(default, baseline.bit shape: what Vivado '
+                         'writes by default) or per-frame CRC '
+                         'checkpoints (baseline_crc.bit shape)')
     ap.add_argument('--no-crc', action='store_true',
-                    help='omit the CRC register writes (the device '
-                         'recomputes and compares on the fly)')
-    ap.add_argument('--ecc', action='store_true',
+                    help='omit the CRC register writes (bulk mode '
+                         'only: the crc layout enables the per-frame '
+                         'check it would then never satisfy)')
+    ap.add_argument('--ecc', dest='ecc', action='store_true',
+                    default=None,
                     help='recompute the UltraScale+ frame ECC from the '
-                         'frame data (word 45 / word 46 bits 0-15)')
+                         'frame data (word 45 / word 46 bits 0-15); '
+                         'the default on UltraScale+')
+    ap.add_argument('--no-ecc', dest='ecc', action='store_false',
+                    help='write the ECC words as the input has them')
     ap.add_argument('--part', default=None,
                     help='header part-name override (published-DB mode '
                          'requires it)')
@@ -690,7 +701,12 @@ def main(argv=None):
     if not os.path.exists(path):
         raise SystemExit(f'error: input not found: {path}')
 
+    if args.no_crc and args.mode != 'bulk':
+        ap.error('--no-crc needs --mode bulk')
+
     arch, order, idcode, part, die_name = resolve_die(args)
+    if args.ecc is None:
+        args.ecc = arch == 'UltraScalePlus'
     wpf = bitstream.ARCHES[arch]['words']
     if args.npz:
         frames = load_npz(path, wpf, order)
