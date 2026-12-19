@@ -462,3 +462,22 @@ def test_cache_stamp_includes_code_digest(monkeypatch, tmp_path):
     monkeypatch.setattr(mkdb, '_code_digest', lambda: 'CODE_A')
     st_a2 = mkdb._cache_stamp('UltraScalePlus', 'stampdie', str(d))
     assert st_a == st_a2
+
+
+def test_load_existing_absent_companions(tmp_path):
+    """The tree convention carries counts_/unexplained_ only for some
+    types -- load_existing tolerates their absence (the staged merge
+    run against the published tree hit exactly this: segbits +
+    defaults present, companions absent)."""
+    res = dict(_RES0)
+    res['counts'] = {}
+    res['unexplained'] = {}
+    mkdb.write_db(str(tmp_path), 'T', 0, res)
+    os.remove(os.path.join(str(tmp_path), 'counts_t.txt'))
+    os.remove(os.path.join(str(tmp_path), 'unexplained_t.txt'))
+    existing = mkdb.load_existing(str(tmp_path), 'T', 0)
+    assert existing is not None
+    assert existing['counts'] == {}
+    assert existing['unexplained'] == {}
+    assert existing['feat_bits'] == _RES0['feat_bits']
+    assert existing['defaults'] == _RES0['defaults']

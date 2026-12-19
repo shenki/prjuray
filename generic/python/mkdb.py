@@ -655,23 +655,32 @@ def load_existing(outdir, ttype, k):
         if len(parts) < 2 or not parts[0].startswith(pre):
             continue
         out['feat_bits'][parts[0][len(pre):]] = parts[1:]
-    for line in open(os.path.join(outdir, f'defaults_{suffix}.db')):
-        b = line.strip()
-        if b:
-            out['defaults'].add(b)
-    for line in open(os.path.join(outdir, f'counts_{suffix}.txt')):
-        parts = line.split()
-        if len(parts) == 2 and parts[0].startswith(pre):
-            out['counts'][parts[0][len(pre):]] = int(parts[1])
-    for line in open(os.path.join(outdir,
-                                  f'unexplained_{suffix}.txt')):
-        parts = line.split()
-        # 'BIT unexplained L of N default D [ambiguous A]':
-        # 0:BIT 1:unexplained 2:L 3:of 4:N 5:default 6:D 7:ambiguous 8:A
-        if len(parts) >= 7 and parts[1] == 'unexplained':
-            amb = int(parts[8]) if len(parts) >= 9 else None
-            out['unexplained'][parts[0]] = (int(parts[2]), int(parts[4]),
-                                            parts[6], amb)
+    # Companion files are optional in the tree convention: the published
+    # checkout carries counts_/unexplained_ only for some types.
+    dpath = os.path.join(outdir, f'defaults_{suffix}.db')
+    if os.path.exists(dpath):
+        for line in open(dpath):
+            b = line.strip()
+            if b:
+                out['defaults'].add(b)
+    cpath = os.path.join(outdir, f'counts_{suffix}.txt')
+    if os.path.exists(cpath):
+        for line in open(cpath):
+            parts = line.split()
+            if len(parts) == 2 and parts[0].startswith(pre):
+                out['counts'][parts[0][len(pre):]] = int(parts[1])
+    upath = os.path.join(outdir, f'unexplained_{suffix}.txt')
+    if os.path.exists(upath):
+        for line in open(upath):
+            parts = line.split()
+            # 'BIT unexplained L of N default D [ambiguous A]':
+            # 0:BIT 1:unexplained 2:L 3:of 4:N 5:default 6:D
+            # 7:ambiguous 8:A
+            if len(parts) >= 7 and parts[1] == 'unexplained':
+                amb = int(parts[8]) if len(parts) >= 9 else None
+                out['unexplained'][parts[0]] = (int(parts[2]),
+                                                int(parts[4]),
+                                                parts[6], amb)
     return out
 
 
