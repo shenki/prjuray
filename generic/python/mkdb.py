@@ -26,6 +26,7 @@ import collections
 import json
 import os
 import pickle
+import random
 import resource
 import shutil
 import time
@@ -43,6 +44,32 @@ import regionmap
 def tile_regions(tg):
     """[(tile, type, region index, first frame index, nframes, offset, n)]"""
     return tg
+
+
+def thin_rng(seed_base, ttype):
+    """The empty-sample thinning rng for one (design, tile type):
+    seeded from the design seed plus a stable crc32 of the type name.
+    Per-type streams make the kept-sample sets independent of the tile
+    iteration order -- adding or removing OTHER types' regions no
+    longer shifts a type's draws (the position-dependence recorded in
+    the Wave-B review: RCLK_HPIO_L kept-samples 24->13 when new tiles
+    sorted before it).  seed_base None disables thinning (all empties
+    kept), matching the historical rng=None behaviour."""
+    if seed_base is None:
+        return None
+    return random.Random(seed_base + zlib.crc32(ttype.encode()))
+
+
+def _thin_rngs(seed_base):
+    """Lazily-built {type: rng} cache for one design's samples() pass."""
+    cache = {}
+
+    def get(ttype):
+        r = cache.get(ttype)
+        if r is None and seed_base is not None:
+            r = cache[ttype] = thin_rng(seed_base, ttype)
+        return r
+    return get
 
 
 class Collector:
@@ -113,22 +140,29 @@ class Collector:
         self.hidden = int(hid.sum())
         return int(len(free) - self.hidden)
 
-    def samples(self, design_dir, empty_keep=0.2, rng=None):
-        """Yields (tile type, region idx within tile, features, bits)."""
+    def samples(self, design_dir, empty_keep=0.2, seed_base=None):
+        """Yields (tile type, region idx within tile, features, bits).
+
+        Empty-feature samples are thinned to ``empty_keep`` from a
+        per-(design, type) rng (thin_rng) -- the kept set of a type is
+        independent of the tile iteration order."""
         ids = DD.load_bits(self.df, design_dir)
         rb = self.region_bits(ids)
         feats = DD.load_features(design_dir, self.sk)
+        get_rng = _thin_rngs(seed_base)
         for tile, rlist in self.tile_regions.items():
             fs = feats.get(tile, set())
             for k, i in enumerate(rlist):
                 bits = rb.get(i, [])
-                if not fs and rng is not None and rng.random() > empty_keep:
-                    continue
+                if not fs:
+                    rng = get_rng(self.regions[i][1])
+                    if rng is not None and rng.random() > empty_keep:
+                        continue
                 yield self.regions[i][1], k, fs, bits
 
-    def sample_codes(self, design_dir, empty_keep=0.2, rng=None):
+    def sample_codes(self, design_dir, empty_keep=0.2, seed_base=None):
         """samples() with the bits as regionmap codes (numpy array, same
-        order) instead of names."""
+        order) instead of names.  Same per-(design, type) thinning."""
         ids = DD.load_bits(self.df, design_dir)
         _, reg, code = self.rmap.pairs(ids)
         cut = (np.flatnonzero(reg[1:] != reg[:-1]) + 1).tolist()
@@ -136,11 +170,14 @@ class Collector:
         sl = dict(zip(reg[starts].tolist() if len(reg) else [],
                       zip(starts, cut + [len(reg)])))
         feats = DD.load_features(design_dir, self.sk)
+        get_rng = _thin_rngs(seed_base)
         for tile, rlist in self.tile_regions.items():
             fs = feats.get(tile, set())
             for k, i in enumerate(rlist):
-                if not fs and rng is not None and rng.random() > empty_keep:
-                    continue
+                if not fs:
+                    rng = get_rng(self.regions[i][1])
+                    if rng is not None and rng.random() > empty_keep:
+                        continue
                 a, b = sl.get(i, (0, 0))
                 yield self.regions[i][1], k, fs, code[a:b]
 
@@ -655,10 +692,9 @@ def _stable_pick(designs, col, k):
 
 def _collect_one(item):
     """Samples of one design [(tile type, region, features, bits)]."""
-    import random
     arch, dn, d = item
-    rng = random.Random(design_seed(d))
-    return list(_collector(arch, dn).samples(d, rng=rng))
+    return list(_collector(arch, dn).samples(d,
+                                             seed_base=design_seed(d)))
 
 
 # Per design sample cache.  One file per design: zlib compressed pickled
@@ -761,7 +797,6 @@ def _cache_one(item):
     Returns [(key, used count, empty count, chunk digest)] in sample
     order."""
     import hashlib
-    import random
     arch, dn, d, path = item
     stamp = _cache_stamp(arch, dn, d)
     if os.path.exists(path):
@@ -776,7 +811,7 @@ def _cache_one(item):
     col = _collector(arch, dn)
     chunks = {}
     for tt, k, fs, codes in col.sample_codes(
-            d, rng=random.Random(design_seed(d))):
+            d, seed_base=design_seed(d)):
         c = chunks.setdefault((tt, k), ([], []))
         if fs:
             c[0].append((fs, codes))
@@ -1154,7 +1189,6 @@ def main():
                     help='per design sample cache (default: '
                     '<db>/<arch>/cache)')
     args = ap.parse_args()
-    import random
     import time
     from concurrent.futures import ProcessPoolExecutor, as_completed
     outdir = os.path.join(dieslib.DB, args.arch)

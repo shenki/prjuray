@@ -272,3 +272,81 @@ def test_write_db_does_not_propagate_through_hardlinks(tmp_path):
     assert new != old_content
     assert os.stat(counts).st_ino != old_ino, "rename did not refresh"
     assert not os.path.exists(counts + '.%d.tmp' % os.getpid())
+
+
+# ------------------------------------------- per-type thinning seeds
+
+def _thin_stream(seed, tt, n=4):
+    r = mkdb.thin_rng(seed, tt)
+    return [r.random() for _ in range(n)]
+
+
+def test_thin_rng_is_per_type_and_stable():
+    """The thinning rng is a pure function of (design seed, type):
+    stable across calls, distinct across types, None disables
+    thinning."""
+    assert _thin_stream(777, 'TYPE_A') == _thin_stream(777, 'TYPE_A')
+    assert _thin_stream(777, 'TYPE_A') != _thin_stream(777, 'TYPE_B')
+    assert mkdb.thin_rng(None, 'TYPE_A') is None
+
+
+def _stub_collector(monkeypatch, order):
+    """A Collector over a synthetic two-type world with stubbed frame
+    data (no build/, no baseline files)."""
+    import types
+    import numpy as np
+    import designdata as DD
+
+    class FakeDF:
+        def __init__(self, die):
+            self.wpf = 93
+            self.frames = [0x1000 + i * 0x100 for i in range(12)]
+            self.index = {f: i for i, f in enumerate(self.frames)}
+            self.base = np.array([], dtype=np.int64)
+
+        def bit_ids(self, far, word, bit):
+            return np.array([], dtype=np.int64)
+
+    monkeypatch.setattr(DD, 'DieFrames', FakeDF)
+    monkeypatch.setattr(DD, 'load_bits',
+                        lambda df, d: np.array([], dtype=np.int64))
+    monkeypatch.setattr(DD, 'load_features', lambda d, sk: {})
+    monkeypatch.setattr(mkdb.featlib, 'SiteKeys', lambda t: None)
+
+    tiles = [('T1', 'TYPE_A'), ('T2', 'TYPE_B')]
+    if order == 'BA':
+        tiles = tiles[::-1]
+    tg = {}
+    for n, (tile, tt) in enumerate(tiles):
+        bits = []
+        for r in range(10):
+            bits.append({
+                'base': '0x%08x' % (0x1000 + ((r * 2) % 12) * 0x100),
+                'frames': 2, 'offset': 64 + r * 64, 'nbits': 32})
+        tg[f'{tile}_X0Y{40 + n}'] = {'type': tt, 'bits': bits}
+    die = types.SimpleNamespace(tiles_tsv='unused')
+    return mkdb.Collector(die, tg)
+
+
+def _kept(col, method):
+    out = {}
+    for tt, k, fs, _x in getattr(col, method)('d', seed_base=777):
+        out.setdefault(tt, set()).add(k)
+    return out
+
+
+def test_samples_thinning_is_order_independent(monkeypatch):
+    """The kept-sample set of a type depends only on (design seed,
+    type) -- reordering the tilegrid's tiles must not shift it (the
+    position-dependence the Wave-B review recorded: RCLK_HPIO_L
+    kept-samples 24->13 when new tiles sorted before it).  Mutant: a
+    single shared rng per design re-couples the streams and the two
+    orders diverge."""
+    c_ab = _stub_collector(monkeypatch, 'AB')
+    kept_ab = _kept(c_ab, 'samples')
+    c_ba = _stub_collector(monkeypatch, 'BA')
+    kept_ba = _kept(c_ba, 'samples')
+    assert kept_ab == kept_ba
+    total = sum(len(v) for v in kept_ab.values())
+    assert 0 < total < 20, total          # thinning really happened
+    assert _kept(c_ab, 'sample_codes') == kept_ab
