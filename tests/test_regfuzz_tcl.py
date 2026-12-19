@@ -327,6 +327,8 @@ def test_isolate_no_stick_between_pairs(tmp_path):
     assert st['BITSTREAM.STARTUP.STARTUPCLK'] == 'CCLK', st
 
 
+@pytest.mark.skipif(shutil.which('tclsh') is None,
+                    reason='tclsh not installed')
 def test_isolate_shard_partition(tmp_path):
     """(c) round-robin shards are pairwise disjoint and cover all pairs,
     with the expected sorted-index assignment."""
@@ -427,6 +429,8 @@ def test_random_mode_reset_invariant(tmp_path):
         assert not (tmp_path / ('r%d.rej' % i)).exists()
 
 
+@pytest.mark.skipif(shutil.which('tclsh') is None,
+                    reason='tclsh not installed')
 def test_rejected_sets_recorded_isolate(tmp_path):
     """A rejected set_property lands in the run's .rej sidecar instead
     of vanishing into a bare catch (the stickiness failure class went
@@ -446,6 +450,8 @@ def test_rejected_sets_recorded_isolate(tmp_path):
         assert st['BITSTREAM.CONFIG.SPI_FALL_EDGE'] == '', st
 
 
+@pytest.mark.skipif(shutil.which('tclsh') is None,
+                    reason='tclsh not installed')
 def test_rejected_sets_recorded_random_and_cleanup(tmp_path):
     """Random mode records rejections too, and a failed write deletes
     the run's .opts AND .rej together (r1), leaving r0/r2 intact."""
@@ -464,6 +470,8 @@ def test_rejected_sets_recorded_random_and_cleanup(tmp_path):
     assert (d2 / 'r0.opts').exists() and (d2 / 'r2.opts').exists()
 
 
+@pytest.mark.skipif(shutil.which('tclsh') is None,
+                    reason='tclsh not installed')
 def test_bad_shard_range_exits(tmp_path):
     """Shard validation enforces the promised 1<=i<=n: an out-of-range
     i (5/4) exits non-zero with the error instead of silently writing
@@ -474,6 +482,8 @@ def test_bad_shard_range_exits(tmp_path):
     assert not list(tmp_path.glob('r_*.opts'))
 
 
+@pytest.mark.skipif(shutil.which('tclsh') is None,
+                    reason='tclsh not installed')
 def test_random_mode_unchanged(tmp_path):
     """(f) random mode: <count> runs, '<property> <value>' .opts lines."""
     proc = run_case(tmp_path, 'random')
