@@ -7,10 +7,17 @@
 #   vivado -mode batch -source regfuzz.tcl -tclargs <part> <count> <seed> [mode] [shard]
 # Writes r<N>.bit and r<N>.opts ("<property> <value>" lines, all options).
 # mode: "random" (default) writes <count> runs with a random 40% subset of
-#   options changed; "isolate" writes one run per (option, value!=default)
-#   pair with everything else at its default -- clean single-option
-#   attribution for optionbits.py (count is unused).  Optional shard "i/n"
-#   (1-based i) splits the pair list round-robin across n parallel runs.
+#   options changed; "isolate" writes one run per (option, value) pair --
+#   unset options read '' so every value pairs, and the default-value run
+#   is the negative control for VALUE bits (an explicit set-to-default can
+#   still set presence/marker bits -- review F3/C8).  count is unused in
+#   isolate mode.  Optional shard "i/n" (1-based, 1<=i<=n) splits the pair
+#   list round-robin across n parallel runs.
+# Writes r<N>.bit and r<N>.opts ("<property> <value>" lines, all options;
+# empty value = never set).  A rejected set/reset is recorded in the run's
+# .rej sidecar ("OPTION VALUE error" lines), never swallowed by a bare
+# catch -- silent rejection is the failure class behind the 2026-12-19
+# stickiness bug.
 set part [lindex $argv 0]
 set count [lindex $argv 1]
 expr {srand([lindex $argv 2])}
@@ -59,15 +66,38 @@ dict for {p vals} $opts { dict set defaults $p [get_property $p $design] }
 # the session (observed: BPI_1ST_READ_CYCLE stuck at 4 in 151 of 154
 # isolation runs).  reset_property-all is the correct isolation reset;
 # with empty captured defaults every value of every option becomes a
-# pair (the default-value run acts as the negative control).
+# pair.  The default-value run is the negative control for VALUE bits
+# only -- an explicit set-to-default can still set presence/marker bits
+# (review F3/C8: the SYSMON marker bit is set by explicit-set runs too).
+
+# A rejected set/reset is RECORDED in the run's .rej sidecar, never
+# swallowed by a bare catch.
+proc try_set {p v design rejpath} {
+    if {[catch {set_property $p $v $design} err]} {
+        set fp [open $rejpath a]
+        puts $fp "$p $v $err"
+        close $fp
+        return 0
+    }
+    return 1
+}
+proc try_reset {p design rejpath} {
+    if {[catch {reset_property $p $design} err]} {
+        set fp [open $rejpath a]
+        puts $fp "$p <reset> $err"
+        close $fp
+        return 0
+    }
+    return 1
+}
 
 # Combination guards bitgen rejects, shared by both modes.
-proc apply_guards {design opts} {
+proc apply_guards {design opts rejpath} {
     if {[dict exists $opts BITSTREAM.STARTUP.STARTUPCLK] && [get_property BITSTREAM.STARTUP.STARTUPCLK $design] eq "USERCLK"} {
-        set_property BITSTREAM.STARTUP.STARTUPCLK CCLK $design
+        try_set BITSTREAM.STARTUP.STARTUPCLK CCLK $design $rejpath
     }
     if {[dict exists $opts BITSTREAM.CONFIG.SPI_BUSWIDTH] && [get_property BITSTREAM.CONFIG.SPI_BUSWIDTH $design] eq "NONE"} {
-        catch {reset_property BITSTREAM.CONFIG.SPI_32BIT_ADDR $design}
+        try_reset BITSTREAM.CONFIG.SPI_32BIT_ADDR $design $rejpath
     }
 }
 
@@ -83,30 +113,36 @@ if {$mode eq "isolate"} {
             exit 1
         }
         incr si -1
+        if {$si < 0 || $si >= $sn} {
+            puts "error: bad shard '$shard' (want i/n with 1<=i<=n, n>=1)"
+            exit 1
+        }
     }
     set pairs [list]
     dict for {p vals} $opts {
-        set d [dict get $defaults $p]
-        foreach v $vals {
-            if {$v ne $d} { lappend pairs [list $p $v] }
-        }
+        # Every value pairs: the captured default is '' for a never-set
+        # option, and the default-value run is the negative control for
+        # value bits (see the header).  The old `v ne $d` filter was a
+        # no-op here and would silently drop the control run if a future
+        # Vivado materialised defaults at capture time.
+        foreach v $vals { lappend pairs [list $p $v] }
     }
     set pairs [lsort $pairs]
     set i 0
     foreach pr $pairs {
         if {$i % $sn == $si} {
             lassign $pr p v
+            set base r_[sanitize $p]_[sanitize $v]
             # Empty every option: bitgen writes true defaults, and the
             # pair below is the ONLY deviation.
-            dict for {q w} $defaults { catch {reset_property $q $design} }
-            catch {set_property $p $v $design}
-            apply_guards $design $opts
-            set base r_[sanitize $p]_[sanitize $v]
+            dict for {q w} $defaults { try_reset $q $design $base.rej }
+            try_set $p $v $design $base.rej
+            apply_guards $design $opts $base.rej
             set fp [open $base.opts w]
             dict for {q vals2} $opts { puts $fp "$q [get_property $q $design]" }
             close $fp
             if {[catch {write_bitstream -force $base.bit} e]} {
-                file delete -force $base.opts
+                file delete -force $base.opts $base.rej
             }
         }
         incr i
@@ -114,20 +150,20 @@ if {$mode eq "isolate"} {
 } else {
     for {set i 0} {$i < $count} {incr i} {
         # Empty every option, then randomise a random subset.
-        dict for {p v} $defaults { catch {reset_property $p $design} }
+        dict for {p v} $defaults { try_reset $p $design r$i.rej }
         dict for {p vals} $opts {
             if {rand() < 0.4} {
                 set v [lindex $vals [expr {int(rand() * [llength $vals])}]]
-                catch {set_property $p $v $design}
+                try_set $p $v $design r$i.rej
             }
         }
         # Combinations bitgen rejects.
-        apply_guards $design $opts
+        apply_guards $design $opts r$i.rej
         set fp [open r$i.opts w]
         dict for {p vals} $opts { puts $fp "$p [get_property $p $design]" }
         close $fp
         if {[catch {write_bitstream -force r$i.bit} e]} {
-            file delete -force r$i.opts
+            file delete -force r$i.opts r$i.rej
         }
     }
 }

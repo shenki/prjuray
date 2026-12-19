@@ -13,7 +13,9 @@ with an empty value errors, reset_property empties the property, and
 write_bitstream does NOT materialise or update design properties (bitgen
 uses the tool's true defaults for unset ones).  The isolation mode
 empties every option per pair (reset_property), so EVERY (option,
-value) pairs -- the default-value run acts as the negative control --
+value) pairs -- the default-value run acts as the negative control for
+VALUE bits only (an explicit set-to-default can still set presence/
+marker bits -- review F3/C8) --
 and unset options record as empty values: the clean single-option
 attribution input for optionbits.py.
 
@@ -59,7 +61,9 @@ TCL = os.path.join(REPO, 'generic', 'tcl', 'regfuzz.tcl')
 # Pairs the script should isolate for the fake world (sorted).  A
 # never-set property reads '' in Vivado, so the captured "default" is
 # empty and EVERY value pairs -- including the default-value run, which
-# acts as the negative control (the live run's 154 pairs are exactly
+# acts as the negative control for VALUE bits only (F3/C8: explicit
+# set-to-default can still set marker bits; the live run's 154 pairs are
+# exactly
 # this: all values of all surviving options).
 PAIRS = [
     ('BITSTREAM.CONFIG.SPI_32BIT_ADDR', 'NO'),
@@ -109,6 +113,9 @@ proc set_property {args} {
     if {[lindex $args 1] eq ""} {
         error "ERROR: [Vivado 12-xxx] invalid empty value for [lindex $args 0]"
     }
+    if {$::REJECT ne "" && [string match $::REJECT [lindex $args 0]]} {
+        error "simulated rejection of [lindex $args 0]"
+    }
     set ::PROPS([lindex $args 0]) [lindex $args 1]
     return
 }
@@ -148,6 +155,9 @@ proc get_drc_checks {} { return [list DRC1 DRC2] }
 # ones).  ::WBFAIL is a glob matched against the file tail to simulate a
 # rejected write.
 set ::WBFAIL ""
+# ::REJECT: a glob; matching options' set_property calls raise (the
+# simulated bitgen rejection used to pin the .rej recording).
+set ::REJECT ""
 proc write_bitstream {args} {
     set f [lindex $args end]
     if {$::WBFAIL ne "" && [string match $::WBFAIL [file tail $f]]} {
@@ -193,6 +203,26 @@ switch -- $::CASE {
     }
     random {
         set argv [list testpart 3 7 random ""]
+        source $::TCLF
+    }
+    rejiso {
+        set ::REJECT {BITSTREAM.CONFIG.SPI_FALL_EDGE}
+        set argv [list testpart 0 7 isolate ""]
+        source $::TCLF
+    }
+    rejrand {
+        set ::REJECT {BITSTREAM.*}
+        set argv [list testpart 3 7 random ""]
+        source $::TCLF
+    }
+    rejclean {
+        set ::REJECT {BITSTREAM.*}
+        set ::WBFAIL {r1.bit}
+        set argv [list testpart 3 7 random ""]
+        source $::TCLF
+    }
+    badrange {
+        set argv [list testpart 0 7 isolate 5/4]
         source $::TCLF
     }
     default { error "unknown case $::CASE" }
@@ -281,7 +311,7 @@ def test_isolate_no_stick_between_pairs(tmp_path):
     bitgen writes true defaults and the pair is the only deviation.
     Discriminator: the LAST pair's file (USERCLK) must show every
     earlier option EMPTY -- under the mutant it carries the stuck
-    SPI_BUSWIDTH=x1 / SPI_FALL_EDGE=TRUE.  Mutant: restoring the
+    SPI_BUSWIDTH=x4 / SPI_FALL_EDGE=TRUE.  Mutant: restoring the
     set-to-defaults reset loop fails this test (and the main test's
     USERCLK dev=={} assertion)."""
     proc = run_case(tmp_path, 'isolate')
@@ -366,6 +396,84 @@ def test_write_failure_drops_opts(tmp_path):
 
 @pytest.mark.skipif(shutil.which('tclsh') is None,
                     reason='tclsh not installed')
+def test_random_mode_reset_invariant(tmp_path):
+    """Golden-pin of the seeded random mode (srand(7), stub world):
+    each iteration carries EXACTLY one non-default option and NOTHING
+    carries over -- the reset invariant.  Under the broken
+    set-to-captured-defaults reset (pre-e2903ec: captures empty, sets
+    fail silently), iteration k+1 accumulates iteration k's value and
+    the pinned contents change.  Depends on tclsh's seeded rand()
+    sequence being stable (glibc TYPE_0); after a Tcl upgrade, verify
+    the invariant by hand before re-pinning."""
+    proc = run_case(tmp_path, 'random')
+    assert proc.returncode == 0, proc.stderr
+    want = [
+        'BITSTREAM.CONFIG.SPI_32BIT_ADDR \n'
+        'BITSTREAM.CONFIG.SPI_BUSWIDTH NONE\n'
+        'BITSTREAM.CONFIG.SPI_FALL_EDGE \n'
+        'BITSTREAM.STARTUP.STARTUPCLK \n',
+        'BITSTREAM.CONFIG.SPI_32BIT_ADDR YES\n'
+        'BITSTREAM.CONFIG.SPI_BUSWIDTH \n'
+        'BITSTREAM.CONFIG.SPI_FALL_EDGE \n'
+        'BITSTREAM.STARTUP.STARTUPCLK \n',
+        'BITSTREAM.CONFIG.SPI_32BIT_ADDR \n'
+        'BITSTREAM.CONFIG.SPI_BUSWIDTH \n'
+        'BITSTREAM.CONFIG.SPI_FALL_EDGE FALSE\n'
+        'BITSTREAM.STARTUP.STARTUPCLK \n',
+    ]
+    for i, w in enumerate(want):
+        f = tmp_path / ('r%d.opts' % i)
+        assert f.read_text() == w, (i, f.read_text())
+        assert not (tmp_path / ('r%d.rej' % i)).exists()
+
+
+def test_rejected_sets_recorded_isolate(tmp_path):
+    """A rejected set_property lands in the run's .rej sidecar instead
+    of vanishing into a bare catch (the stickiness failure class went
+    unlogged for exactly that reason).  ::REJECT hits one option: both
+    of its pairs are rejected; every other run stays clean."""
+    proc = run_case(tmp_path, 'rejiso')
+    assert proc.returncode == 0, proc.stderr
+    rejs = sorted(p.name for p in tmp_path.glob('r_*.rej'))
+    assert len(rejs) == 2, rejs
+    assert all('SPI_FALL_EDGE' in n for n in rejs), rejs
+    for n in rejs:
+        txt = (tmp_path / n).read_text()
+        assert 'simulated rejection' in txt, txt
+    # the rejected runs' state shows the option never took
+    for n in rejs:
+        st = state(tmp_path, n[:-4] + '.opts')
+        assert st['BITSTREAM.CONFIG.SPI_FALL_EDGE'] == '', st
+
+
+def test_rejected_sets_recorded_random_and_cleanup(tmp_path):
+    """Random mode records rejections too, and a failed write deletes
+    the run's .opts AND .rej together (r1), leaving r0/r2 intact."""
+    proc = run_case(tmp_path, 'rejrand')
+    assert proc.returncode == 0, proc.stderr
+    assert sorted(p.name for p in tmp_path.glob('r*.rej')) == \
+        ['r0.rej', 'r1.rej', 'r2.rej']
+
+    d2 = tmp_path / 'clean'
+    d2.mkdir()
+    proc2 = run_case(d2, 'rejclean')
+    assert proc2.returncode == 0, proc2.stderr
+    assert (d2 / 'r0.rej').exists() and (d2 / 'r2.rej').exists()
+    assert not (d2 / 'r1.rej').exists()
+    assert not (d2 / 'r1.opts').exists()
+    assert (d2 / 'r0.opts').exists() and (d2 / 'r2.opts').exists()
+
+
+def test_bad_shard_range_exits(tmp_path):
+    """Shard validation enforces the promised 1<=i<=n: an out-of-range
+    i (5/4) exits non-zero with the error instead of silently writing
+    an empty shard."""
+    proc = run_case(tmp_path, 'badrange')
+    assert proc.returncode != 0
+    assert 'bad shard' in proc.stdout + proc.stderr
+    assert not list(tmp_path.glob('r_*.opts'))
+
+
 def test_random_mode_unchanged(tmp_path):
     """(f) random mode: <count> runs, '<property> <value>' .opts lines."""
     proc = run_case(tmp_path, 'random')
