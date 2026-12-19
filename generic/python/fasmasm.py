@@ -262,12 +262,14 @@ class Assembler:
         for k in range(self.max_regions(ttype)):
             names = self._names.get((ttype, k))
             if names is None:
-                names = frozenset(f[0] for f in self.db.get(ttype, k)[0])
-                self._names[(ttype, k)] = names
-            if key in names:
+                # first entry of a name wins, as the scan it replaces
+                names = {}
                 for name, pos, neg in self.db.get(ttype, k)[0]:
-                    if name == key:
-                        return k, pos, neg
+                    names.setdefault(name, (pos, neg))
+                self._names[(ttype, k)] = names
+            hit = names.get(key)
+            if hit is not None:
+                return (k,) + hit
         return None
 
     def defaults_of(self, ttype, k):
