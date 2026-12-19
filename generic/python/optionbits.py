@@ -5,8 +5,13 @@
 from the option fuzzing bitstreams (generic/tcl/regfuzz.tcl).
 
 Each option value becomes a feature of the tiles whose bits it changes:
-  build/db/<arch>/segbits_opt_<tile type>.db
+  <outdir>/segbits_opt_<tile type>.db
       "<TYPE>.BITSTREAM.<option>=<value> <bit> ..."
+
+--outdir is required and guarded (check_outdir): a git work tree root or
+any path under a database/ directory is refused unless --allow-protected
+(the published-DB incident class of 2026-12-19); build staging trees are
+ordinary directories.  Outputs are written temp+rename (write_opt).
 """
 import argparse
 import collections
@@ -18,6 +23,26 @@ import bitstream
 import mkdb as BD
 import designdata as DD
 import dies as dieslib
+
+
+def check_outdir(path, allow):
+    """Refuse protected destinations unless --allow-protected: a git
+    work tree root (the published DB checkout is one -- the incident
+    class of 2026-12-19, where an in-place rewrite propagated through
+    hardlinked staging chains into it) or any path under a database/
+    directory.  Build staging trees (build/db-*) are ordinary
+    directories and pass without the flag."""
+    real = os.path.realpath(path)
+    problems = []
+    if os.path.isdir(os.path.join(real, '.git')):
+        problems.append('a git work tree root')
+    if 'database' in real.split(os.sep):
+        problems.append('under a database/ directory')
+    if problems and not allow:
+        raise SystemExit(
+            f'error: --outdir {path} is {" and ".join(problems)} -- '
+            'refusing to write into the published-DB incident class '
+            '(pass --allow-protected if this is intentional)')
 
 
 def write_opt(outdir, tt, k, res):
@@ -42,13 +67,18 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--die', required=True)
     ap.add_argument('--dirs', required=True, nargs='+')
-    ap.add_argument('--outdir', default=None,
-                    help='write the opt files here instead of the '
-                         'DB tree (default: <DB>/<arch>)')
+    ap.add_argument('--outdir', required=True,
+                    help='write the segbits_opt_*.db files here (no '
+                         'default -- the published DB is never a target; '
+                         'see --allow-protected)')
+    ap.add_argument('--allow-protected', action='store_true',
+                    help='permit an outdir that is a git work tree root '
+                         'or under a database/ directory')
     args = ap.parse_args()
+    check_outdir(args.outdir, args.allow_protected)
     die = dieslib.load()[args.die]
     dbdir = os.path.join(dieslib.DB, die.arch)
-    outdir = args.outdir or dbdir
+    outdir = args.outdir
     tg = json.load(open(os.path.join(dbdir, die.name, 'tilegrid.json')))
     col = BD.Collector(die, tg)
     runs = []

@@ -18,6 +18,8 @@ import os
 import subprocess
 import sys
 
+import pytest
+
 import optionbits
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -69,3 +71,44 @@ def test_cli_exposes_outdir():
         capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
     assert '--outdir' in proc.stdout
+    assert '--allow-protected' in proc.stdout
+
+
+def test_outdir_is_required():
+    proc = subprocess.run(
+        [sys.executable,
+         os.path.join(REPO, 'generic', 'python', 'optionbits.py'),
+         '--die', 'xcku3p', '--dirs', 'nowhere'],
+        capture_output=True, text=True, check=False)
+    assert proc.returncode == 2
+    assert '--outdir' in proc.stderr
+
+
+def test_check_outdir_guard(tmp_path):
+    # a git work tree root: refused
+    wt = tmp_path / 'checkout'
+    (wt / '.git').mkdir(parents=True)
+    with pytest.raises(SystemExit, match='error:'):
+        optionbits.check_outdir(str(wt), False)
+    # the flag lifts it
+    optionbits.check_outdir(str(wt), True)
+    # under a database/ directory: refused
+    dbp = tmp_path / 'database' / 'some-db'
+    dbp.mkdir(parents=True)
+    with pytest.raises(SystemExit, match='database/'):
+        optionbits.check_outdir(str(dbp), False)
+    optionbits.check_outdir(str(dbp), True)
+    # an ordinary build staging tree: passes
+    plain = tmp_path / 'build' / 'db-v9' / 'UltraScalePlus'
+    plain.mkdir(parents=True)
+    optionbits.check_outdir(str(plain), False)
+
+
+def test_check_outdir_guard_mutant_surface():
+    # The guard must actually be wired into main(): the CLI refuses a
+    # work-tree-root outdir even when --die/--dirs are valid shapes.
+    # (End-to-end needs a DB tree; assert the wiring by source instead
+    # of running main -- the mutant that drops the call fails here.)
+    src = open(os.path.join(REPO, 'generic', 'python',
+                            'optionbits.py')).read()
+    assert 'check_outdir(args.outdir, args.allow_protected)' in src
