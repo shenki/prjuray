@@ -481,3 +481,17 @@ def test_load_existing_absent_companions(tmp_path):
     assert existing['unexplained'] == {}
     assert existing['feat_bits'] == _RES0['feat_bits']
     assert existing['defaults'] == _RES0['defaults']
+
+
+def test_task_record_keeps_merge_conflicts(tmp_path):
+    """A reused task does not run, so its merge conflicts must come
+    back from its record: otherwise a re-run with unchanged inputs
+    reports 0 conflicts and removes merge_conflicts.txt."""
+    out = str(tmp_path)
+    mkdb.write_db(out, 'T', 0, _RES0)
+    conf = ['CONFLICT X0Y0.BEL.A=1: kept published 2 bits, ...']
+    mkdb._save_task_record(out, ('T', 0), 'd1', {'conflicts': 1},
+                           'T.0: line', conf)
+    rec = mkdb._task_record(out, ('T', 0), 'd1')
+    assert rec is not None and rec['conflicts'] == conf
+    assert mkdb._task_record(out, ('T', 0), 'other') is None

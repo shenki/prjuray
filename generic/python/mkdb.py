@@ -1277,10 +1277,13 @@ def _task_record(outdir, key, digest):
         return None
 
 
-def _save_task_record(outdir, key, digest, summary, line):
+def _save_task_record(outdir, key, digest, summary, line, conflicts=()):
     path = _task_record_path(outdir, key)
     os.makedirs(os.path.dirname(path), exist_ok=True)
+    # The merge conflicts of the task are kept with its record: a
+    # reused task does not run, and must still report them.
     rec = dict(digest=digest, summary=summary, line=line,
+               conflicts=list(conflicts),
                files=[_file_hash(p) for p in _task_files(outdir, key)])
     tmp = f'{path}.{os.getpid()}.tmp'
     with open(tmp, 'w') as f:
@@ -1380,18 +1383,19 @@ def main():
     results = {}
     digests = {}
     todo = []
+    conflicts_all = []
     for t in tasks:
         dg = digests[t[1]] = _task_digest(t, args.max_samples)
         rec = _task_record(outdir, t[1], dg)
         if rec:
             results[t[1]] = (rec['summary'], rec['line'])
+            conflicts_all.extend(rec.get('conflicts', ()))
         else:
             todo.append(t)
     if len(todo) < len(tasks):
         print(f'# {len(tasks) - len(todo)} of {len(tasks)} tasks reused '
               '(inputs unchanged)', flush=True)
     tasks = todo
-    conflicts_all = []
     t0 = time.time()
     # One task per process: a task's peak memory is returned to the system
     # when it ends (and measured).
@@ -1469,7 +1473,8 @@ def main():
                 key, summary, line, peak, dt, conf = done.result()
                 conflicts_all.extend(conf)
             results[key] = (summary, line)
-            _save_task_record(outdir, key, digests[key], summary, line)
+            _save_task_record(outdir, key, digests[key], summary, line,
+                              conf)
             ndone += 1
             print(f'# task {ndone}/{len(tasks)} {key[0]}.{key[1]} samples '
                   f'{summary["samples"]} {dt:.0f} s peak '
