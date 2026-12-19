@@ -12,6 +12,9 @@
 # prediction totals, per tile type changes) with the golden summary.
 # Exit status 0: identical to golden; 1: some value changed (read the
 # table: fewer undocumented / missed bits is better); 2: a step failed.
+# Before the die loop it also runs the G6-docs gate (committed generated
+# docs vs the current DB trees + gate core; no Vivado, skip-with-record
+# on checkouts without a renderable DB tree -- see generic/ci.sh body).
 #
 # Everything lives under $URAY_BUILD/ci (never touches build/db):
 #   ci/golden/<die>/{tilegrid.json,summary.txt,info}  pinned tile grid + golden
@@ -55,6 +58,22 @@ now() { date +%s.%N; }
 el() { printf '%.0f' "$(echo "$(now) - $1" | bc)"; }
 
 rc_all=0
+
+# G6-docs gate (no Vivado): the committed generated docs under
+# docs/primitives/ must match the current bit databases, and the gate
+# core (name resolution, param coverage, value-domain agreement,
+# prose budget, link check, census cross-check) must pass.  Contract
+# (generic/python/docgen/gates.py): the published DB tree is consumed
+# when its fill is present, build trees are the fallback, and a
+# checkout with neither records an explicit skip instead of failing
+# (build/ is gitignored).  A non-zero exit here means the committed
+# pages are out of sync with the tree: re-run
+# generic/python/docgen/run_docgen.py and commit the regenerated RST.
+if ! python3 "$G/python/docgen/gates.py"; then
+    echo "ci: G6-docs gate failed - regenerate docs (run_docgen.py)"
+    rc_all=2
+fi
+
 for die in "$@"; do
     c=$(conf "$die") || { echo "ci: no configuration for $die"; exit 2; }
     read -r arch train hold hmax djobs dmem <<< "$c"

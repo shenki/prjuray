@@ -62,6 +62,12 @@ to develop a free and open Verilog to bitstream toolchain for these devices.
    methodology/differential_analysis
 
 .. toctree::
+   :maxdepth: 2
+   :caption: Primitives
+
+   primitives/index
+
+.. toctree::
    :maxdepth: 1
    :caption: Appendices
 

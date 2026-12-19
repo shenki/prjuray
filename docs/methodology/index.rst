@@ -78,6 +78,10 @@ steps (from :source:`generic/README.md`):
        ``python/export_required_features.py``
      - frames (``.frm`` / bits.npz-shape ``.npz``), per-die
        ``required_features.fasm`` + raw-bits sidecar
+   * - Generated primitive docs
+     - ``python/docgen/run_docgen.py`` (gate core
+       ``python/docgen/gates.py``, G6-docs)
+     - committed ``docs/primitives/*.rst`` reference pages, drift-gated
 
 See :doc:`/methodology/tile_grid` and :doc:`/methodology/bit_database` for
 detail.
@@ -116,4 +120,6 @@ See Also
 * :doc:`/methodology/tile_grid` — tile grid learning
 * :doc:`/methodology/bit_database` — segbit database format
 * :doc:`/methodology/differential_analysis` — the fuzzer methodology
+* :doc:`/primitives/index` — generated per-primitive reference pages
+  (DSP48E2 pilot) and the G6-docs gate
 * :source:`generic/README.md`

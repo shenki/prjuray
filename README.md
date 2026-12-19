@@ -54,6 +54,13 @@ commit, the file formats and per die check results. They are snapshots of
 work in progress (see "Current status"), exported from a local build with
 `generic/export_db.sh`.
 
+The databases also drive the generated [`docs/primitives/`](docs/primitives/)
+chapter: per-primitive reference pages (DSP48E2 pilot) rendered by
+[`generic/python/docgen/`](generic/python/docgen/) from the databases —
+committed RST, regenerated with `run_docgen.py`, and drift-gated by
+the G6-docs gate core (`generic/ci.sh`; see
+[`generic/python/docgen/README.md`](generic/python/docgen/README.md)).
+
 # Current status (2026-09-28)
 
 The [`generic/`](generic/README.md) flow documents the bitstream of every
