@@ -62,7 +62,7 @@ def test_raw_bin_passthrough(tmp_path):
 def test_container_length_mismatch(tmp_path):
     from conftest import _tlv
     # declared payload length (99) lies about the actual 8 bytes
-    data = BIT_PREFIX + _tlv(b'e', (99).to_bytes(4, 'big') + b'\x00' * 8)
+    data = BIT_PREFIX + b'e' + (99).to_bytes(4, 'big') + b'\x00' * 8
     with pytest.raises(ValueError, match='payload length'):
         bitinspect.parse_container(data)
 

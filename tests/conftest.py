@@ -158,7 +158,7 @@ def build_bit_file(path, nframes=3, with_crc=True, arch='UltraScalePlus',
     header += _tlv(b'b', part.encode() + b'\x00')
     header += _tlv(b'c', b'12-17-2026')
     header += _tlv(b'd', b'14:00:00')
-    header += _tlv(b'e', len(payload).to_bytes(4, 'big') + payload)
+    header += b'e' + len(payload).to_bytes(4, 'big') + payload
     with open(path, 'wb') as f:
         f.write(header)
     return words, crc1, crc2, frames

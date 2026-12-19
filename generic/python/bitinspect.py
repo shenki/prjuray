@@ -96,21 +96,25 @@ def parse_container(data):
     fields = {}
     tags = {'a': 'design', 'b': 'part', 'c': 'date', 'd': 'time'}
     while cursor:
-        if len(cursor) < 3:
-            raise ValueError('truncated .bit header field')
         tag = cursor[0:1]
-        length = int.from_bytes(cursor[1:3], 'big')
-        value = cursor[3:3 + length]
-        if len(value) != length:
-            raise ValueError('truncated .bit header value')
         if tag == b'e':
-            declared = int.from_bytes(value[:4], 'big')
-            payload = value[4:]
+            # 'e' is the tag followed by a 4-byte big-endian payload
+            # length (the other fields carry a 2-byte length).
+            if len(cursor) < 5:
+                raise ValueError('truncated .bit payload length')
+            declared = int.from_bytes(cursor[1:5], 'big')
+            payload = cursor[5:]
             if declared != len(payload):
                 raise ValueError(
                     f'.bit payload length {declared} != actual {len(payload)}')
             fields['bits'] = declared * 8
             return fields, payload
+        if len(cursor) < 3:
+            raise ValueError('truncated .bit header field')
+        length = int.from_bytes(cursor[1:3], 'big')
+        value = cursor[3:3 + length]
+        if len(value) != length:
+            raise ValueError('truncated .bit header value')
         name = tags.get(tag.decode('ascii', 'replace'))
         if name:
             fields[name] = value.rstrip(b'\x00').decode('ascii', 'replace')

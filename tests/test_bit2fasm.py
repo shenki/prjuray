@@ -98,7 +98,7 @@ def write_frames_bit(path, frames, part=PART, design='synthetic-test'):
     header += _tlv(b'b', part.encode() + b'\x00')
     header += _tlv(b'c', b'12-17-2026')
     header += _tlv(b'd', b'14:00:00')
-    header += _tlv(b'e', len(payload).to_bytes(4, 'big') + payload)
+    header += b'e' + len(payload).to_bytes(4, 'big') + payload
     with open(path, 'wb') as f:
         f.write(header)
 
