@@ -54,6 +54,50 @@ def test_write_opt_replaces_by_rename(tmp_path):
     assert not os.path.exists(path + '.%d.tmp' % os.getpid())
 
 
+def test_split_markers_moves_shared_bits(tmp_path):
+    """The =EXPLICIT encoding (decision 2026-12-19): a bit set for >=2
+    values of the same option is a presence marker -- it moves to a
+    single OPTION=EXPLICIT feature and never stays inside value
+    features; a value whose bits are all shared emits no value
+    feature; bits of options with a single observed value never
+    move."""
+    res = {
+        'feat_bits': {
+            'BITSTREAM.O=A': ['01_001', '01_002'],
+            'BITSTREAM.O=B': ['01_002'],
+            'BITSTREAM.O=C': ['01_003'],
+            'BITSTREAM.P=ONLY': ['02_010'],
+        },
+        'defaults': {}, 'counts': {}, 'unexplained': {},
+    }
+    out = optionbits.split_markers(res)
+    assert out['feat_bits'] == {
+        # A keeps its exclusive bit; its shared 01_002 moved out
+        'BITSTREAM.O=A': ['01_001'],
+        # B's only bit was shared -> no value feature for B
+        # C keeps its exclusive bit (single-value option P stays put)
+        'BITSTREAM.O=C': ['01_003'],
+        'BITSTREAM.P=ONLY': ['02_010'],
+        'BITSTREAM.O=EXPLICIT': ['01_002'],
+    }
+    # the written file carries the EXPLICIT line in the DB grammar
+    path = optionbits.write_opt(str(tmp_path), 'T', 0, out)
+    lines = open(path).read().splitlines()
+    assert 'T.BITSTREAM.BITSTREAM.O=EXPLICIT 01_002' in lines
+    assert not any('O=B' in ln for ln in lines)
+    # input dict is not mutated
+    assert 'BITSTREAM.O=B' in res['feat_bits']
+
+
+def test_split_markers_mutation_surface():
+    """The split must be wired into the attribution path (mutant:
+    correlating without split_markers re-emits marker bits inside
+    value features -- the F3 defect)."""
+    src = open(os.path.join(REPO, 'generic', 'python',
+                            'optionbits.py')).read()
+    assert 'res = split_markers(BD.correlate(samples))' in src
+
+
 def test_write_opt_creates_missing_file(tmp_path):
     out = str(tmp_path / 'sub')
     os.makedirs(out)

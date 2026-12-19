@@ -8,6 +8,13 @@ Each option value becomes a feature of the tiles whose bits it changes:
   <outdir>/segbits_opt_<tile type>.db
       "<TYPE>.BITSTREAM.<option>=<value> <bit> ..."
 
+=EXPLICIT encoding (maintainer decision 2026-12-19, Stage 1c): a bit
+set for two or more values of the same option is a presence marker
+("the option was explicitly set"; an explicit set-to-default sets
+marker bits too -- review F3/C8) and is emitted once as
+"<TYPE>.BITSTREAM.<option>=EXPLICIT", never inside a value feature
+(split_markers).
+
 --outdir is required and guarded (check_outdir): a git work tree root or
 any path under a database/ directory is refused unless --allow-protected
 (the published-DB incident class of 2026-12-19); build staging trees are
@@ -43,6 +50,43 @@ def check_outdir(path, allow):
             f'error: --outdir {path} is {" and ".join(problems)} -- '
             'refusing to write into the published-DB incident class '
             '(pass --allow-protected if this is intentional)')
+
+
+def split_markers(res):
+    """The =EXPLICIT encoding (maintainer decision 2026-12-19, Stage
+    1c): a bit set for TWO OR MORE values of the same option is a
+    presence marker ("the option was explicitly set" -- review F3/C8:
+    an explicit set-to-default sets marker bits too), never part of a
+    value feature's identity.  Shared bits move to a single
+    OPTION=EXPLICIT feature; value features keep their exclusive bits
+    (a value whose bits are all shared emits no value feature).
+    Returns a new res dict; counts keep the correlate's per-feature
+    tallies (EXPLICIT features have no count entry -- informational)."""
+    feat_bits = res['feat_bits']
+    per_opt = collections.defaultdict(dict)
+    for feat, bits in feat_bits.items():
+        opt, _, val = feat.partition('=')
+        per_opt[opt][val] = bits
+    shared = set()
+    explicit = collections.defaultdict(list)
+    for opt, vals in per_opt.items():
+        count = collections.Counter()
+        for bits in vals.values():
+            for b in bits:
+                count[b] += 1
+        for b, n in count.items():
+            if n >= 2:
+                shared.add((opt, b))
+                explicit[opt].append(b)
+    out = {}
+    for feat, bits in feat_bits.items():
+        opt, _, _ = feat.partition('=')
+        keep = [b for b in bits if (opt, b) not in shared]
+        if keep:
+            out[feat] = keep
+    for opt, bits in explicit.items():
+        out[f'{opt}=EXPLICIT'] = sorted(set(bits))
+    return dict(res, feat_bits=out)
 
 
 def write_opt(outdir, tt, k, res):
@@ -115,7 +159,7 @@ def main():
             k = col.tile_regions[col.regions[i][0]].index(i)
             per_type[(tt, k)].append((feats, rb.get(i, [])))
     for (tt, k), samples in per_type.items():
-        res = BD.correlate(samples)
+        res = split_markers(BD.correlate(samples))
         write_opt(outdir, tt, k, res)
         print(tt, k, 'features', len(res['feat_bits']), 'unexplained',
               len(res['unexplained']))
