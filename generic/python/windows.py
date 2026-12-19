@@ -12,8 +12,19 @@ fewest designs) that is used in (nearly) every design changing the bit;
 the window of a tile type is the range of bits attributed to its tiles,
 relative to the tile's grid row (tilegrid.Grid.row_bit).
 
+Site-less and pip-less tiles (e.g. the centre row RCLK_CLEL_R_L /
+RCLK_CLEL_R_R) are in no design's feature dump, so their tiles never enter
+the used set and the activity attribution above can never reach their bits
+(the attribution blind spot of the T1 audit).  Fallback: a frame column
+whose grid columns are assigned by the colmap to a single grid column --
+no other grid column shares it -- and whose only tile type with a
+structural window that never enters the used set is one type, gets its
+otherwise unattributed changing bits (a bit changing in at least
+MIN_DESIGNS designs, claimed by no used-set tile: activity attribution
+wins) attributed to that type.
+
   windows.py --die <die> --designs <roots> --tilegrid <tilegrid.json>
-      --out <windows.json>
+      [--colmap <colmap.json>] --out <windows.json>
 
 windows.json: {tile type: {"lo", "hi" (relative bit range), "tiles" (tiles
 with attributed bits), "bits" (attributed bits), "hist" (attributed bits per
@@ -39,7 +50,101 @@ def to_words(mask, nw):
                     dtype=np.uint64)
 
 
-def learn(die, design_root, tg, verbose=False):
+def exclusive_columns(grid, df, by_col, use, inert, colmap=None):
+    """{first frame index: (nframes, tile type, tile)} of the frame columns
+    owned exclusively by one tile type that never enters the used set.
+
+    The grid columns of a frame column come from the colmap (crmap + the
+    frame column list of tilegrid.frame_columns; the t1 audit's derivation)
+    or, without a colmap, from the tile grid's own frame columns (by_col:
+    the grid column of every tile with a region).  A frame column shared
+    by more than one grid column is not exclusive (the audit's "assigned"
+    status: no peers).  Of the tile types with a structural window in the
+    exclusive grid column whose tiles are in no design's feature dump
+    (never in the used set), exactly one must be present: the type's bits
+    are then attributed without the used-set requirement (attribute_dead_
+    bits), the activity attribution of the used types winning their bits.
+
+    The candidate types are the inert ones (no PIPs and no sites in
+    Vivado's tile type table, tilegrid.inert_types): only their tiles are
+    structurally absent from every design's feature dump, so only they can
+    be an attribution blind spot -- configured types the corpus merely did
+    not exercise are a stimulus gap, not this mechanism (their bits stay
+    unattributed until a design uses them)."""
+    cols = TG.frame_columns(df)
+    assign = {}  # first frame index -> [nframes, {(cr, gx)}]
+    if colmap:
+        with open(colmap) as f:
+            cm = json.load(f)
+        crmap = {int(cr): tuple(k) for cr, k in cm['crmap'].items()}
+        where = {}  # (frame row key, frame column major) -> (first, nfr)
+        for key, clist in cols.items():
+            for col, first, nfr in clist:
+                where[(key, col)] = (first, nfr)
+        for cr, gx, col in cm['colmap']:
+            key = crmap.get(cr)
+            if key is None:
+                continue
+            fn = where.get((key, col))
+            if fn is None:
+                continue
+            e = assign.setdefault(fn[0], [fn[1], set()])
+            e[1].add((cr, gx))
+    else:
+        for (cr, gx), (first, nfr) in by_col.items():
+            e = assign.setdefault(first, [nfr, set()])
+            e[1].add((cr, gx))
+    used_types = {t['type'] for n, t in grid.tiles.items()
+                  if n in use and use[n]}
+    out = {}
+    for first, (nfr, gxs) in sorted(assign.items()):
+        if len(gxs) != 1:
+            continue  # shared frame column: not exclusive
+        cr, gx = next(iter(gxs))
+        types = set()
+        tile = None
+        for n, t in grid.tiles.items():
+            if t['gx'] != gx or grid.crrow.get(t['gy']) != cr:
+                continue
+            if t['type'] in used_types or t['type'] not in inert or \
+                    grid.structural_window(n) is None:
+                continue
+            types.add(t['type'])
+            if tile is None or n < tile:
+                tile = n
+        if len(types) != 1:
+            continue  # ambiguous: more than one candidate type
+        out[first] = (nfr, types.pop(), tile)
+    return out
+
+
+def attribute_dead_bits(grid, act, first, nfr, tile, attributed, owned,
+                        tiles_with, nbf):
+    """The otherwise unattributed changing bits of an exclusive frame
+    column to its site-less tile: a bit changes in at least MIN_DESIGNS
+    designs (the activity path's discipline; PREC / MAXUSE do not apply --
+    the type's tiles have no usage mask) and was claimed by no used-set
+    tile (activity attribution wins)."""
+    t = grid.tiles[tile]
+    base = grid.row_bit(t['gy'])
+    if base is None:
+        return
+    anyact = act.any(axis=2)
+    fi, off = np.nonzero(anyact[first:first + nfr])
+    if not len(fi):
+        return
+    masks = act[first + fi, off]
+    support = np.bitwise_count(masks).sum(axis=1)
+    tt = t['type']
+    for i in range(len(fi)):
+        if support[i] < MIN_DESIGNS or \
+                (first + fi[i]) * nbf + off[i] in attributed:
+            continue
+        owned[tt][int(off[i]) - base] += 1
+        tiles_with[tt].add(tile)
+
+
+def learn(die, design_root, tg, verbose=False, colmap=None):
     grid = TG.Grid(die)
     df = DD.DieFrames(die)
     act, use, D = TG.activity(die, df, design_root)
@@ -67,9 +172,17 @@ def learn(die, design_root, tg, verbose=False):
         u = use.get(name, 0)
         if u and grid.row_bit(grid.tiles[name]['gy']) is not None:
             members[fc].append(name)
+    # Frame columns whose single grid column's only window-holding inert
+    # type (no PIPs, no sites: structurally absent from every feature
+    # dump) never enters the used set: their otherwise unattributed
+    # changing bits go to that type (the activity attribution above wins
+    # the bits the used tiles claim).
+    fb = exclusive_columns(grid, df, by_col, use, TG.inert_types(die),
+                           colmap)
     anyact = act.any(axis=2)
     owned = collections.defaultdict(collections.Counter)  # type -> rel
     tiles_with = collections.defaultdict(set)
+    attributed = set()  # bit ids the activity path claimed
     for (first, nfr), names in members.items():
         sub = anyact[first:first + nfr]
         fi, off = np.nonzero(sub)
@@ -104,6 +217,19 @@ def learn(die, design_root, tg, verbose=False):
             rel = o - grid.row_bit(t['gy'])
             owned[t['type']][rel] += 1
             tiles_with[t['type']].add(n)
+        attributed.update((first + f) * nbf + o
+                          for f, o in zip(fi[sel].tolist(),
+                                          off[sel].tolist()))
+    # The fallback runs over every exclusive column after the activity
+    # pass: it only picks up bits no used-set tile claimed (including in
+    # columns the activity pass skipped above).
+    for first in sorted(fb):
+        nfr, _tt, tile = fb[first]
+        attribute_dead_bits(grid, act, first, nfr, tile, attributed, owned,
+                            tiles_with, nbf)
+    if verbose and fb:
+        print('exclusive columns', len(fb),
+              'types', ' '.join(sorted({tt for _, tt, _ in fb.values()})))
     out = {}
     for tt, c in owned.items():
         rels = sorted(c)
@@ -236,6 +362,9 @@ def main():
     ap.add_argument('--die', required=True)
     ap.add_argument('--designs')
     ap.add_argument('--tilegrid')
+    ap.add_argument('--colmap', help='colmap.json of the die: the frame '
+                    'column assignment of the exclusive-column fallback '
+                    '(default: the tile grid\'s own frame columns)')
     ap.add_argument('--probe-db', help='bit database directory built with '
                     'the probe tile grid of the die')
     ap.add_argument('--probe-span', type=int)
@@ -254,7 +383,7 @@ def main():
     else:
         with open(args.tilegrid) as f:
             tg = json.load(f)
-        out = learn(die, args.designs, tg, True)
+        out = learn(die, args.designs, tg, True, args.colmap)
         with open(args.out, 'w') as f:
             json.dump(out, f, indent=1, sort_keys=True)
         for tt, w in sorted(out.items()):

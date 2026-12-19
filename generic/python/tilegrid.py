@@ -909,11 +909,16 @@ def build(grid, dframes, cols, crmap, colmap, colmap1, verbose=False,
     out = {}
     # Tile types without PIPs and sites (e.g. Series7 HCLK_FIFO_L, breaks,
     # terminations) own no configuration bits: no region (like prjxray).
+    # A learnt window overrides the prior: windows.py attributes the bits
+    # of frame columns owned exclusively by such types to them (their tiles
+    # are in no design's feature dump), which is activity evidence that
+    # the type owns bits.
     inert = inert_types(grid.die)
     for name, t in grid.tiles.items():
         w = grid.tile_window(name)
         entry = dict(type=t['type'], gx=t['gx'], gy=t['gy'], bits=[])
-        if w is not None and t['type'] not in inert:
+        if w is not None and (t['type'] not in inert or
+                              t['type'] in grid.type_windows):
             cr, lo, n = w
             key = crmap.get(cr)
             col = tilemap.get(name, colmap.get((cr, t['gx'])))
