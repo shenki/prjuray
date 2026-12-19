@@ -851,10 +851,15 @@ _TILES_TSV = {}
 
 def _cache_stamp(arch, dn, d):
     # feature code, its data files and switches, the die's site files
-    # (designdata.feature_inputs_stamp): anything changing the features
+    # (designdata.feature_inputs_stamp): anything changing the features.
+    # _code_digest() too: the sample cache stores THINNED samples --
+    # any mkdb change to the sampling code (e.g. the per-type thinning
+    # seeds) must invalidate it, or stale kept-sample patterns ride
+    # along silently.
     if dn not in _TILES_TSV:
         _TILES_TSV[dn] = dieslib.load()[dn].tiles_tsv
-    st = [CACHE_VERSION, DD.feature_inputs_stamp(_TILES_TSV[dn])]
+    st = [CACHE_VERSION, _code_digest(),
+          DD.feature_inputs_stamp(_TILES_TSV[dn])]
     for p in (os.path.join(d, 'bits.npz'),
               os.path.join(d, 'design.features.gz'),
               os.path.join(dieslib.DB, arch, dn, 'tilegrid.json')):

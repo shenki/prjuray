@@ -432,3 +432,33 @@ def test_merge_results_rule_table():
     # inputs are not mutated
     assert existing['feat_bits']['A.BEL.F=1'] == ['01_001', '01_002']
     assert res['feat_bits']['A.BEL.F=1'] == ['01_002', '01_003']
+
+
+def test_cache_stamp_includes_code_digest(monkeypatch, tmp_path):
+    """The sample cache stores THINNED samples: _cache_stamp must
+    include the mkdb code digest, or a sampling-code change (the
+    per-type thinning seeds) reuses stale kept-sample patterns."""
+    import types
+    tsv = tmp_path / 'tiles.tsv'
+    tsv.write_text('')
+    monkeypatch.setattr(mkdb.dieslib, 'DB', str(tmp_path))
+    monkeypatch.setattr(
+        mkdb.dieslib, 'load',
+        lambda: {'stampdie': types.SimpleNamespace(tiles_tsv=str(tsv))})
+    monkeypatch.setattr(mkdb.DD, 'feature_inputs_stamp', lambda t: 'S')
+    d = tmp_path / 's1'
+    d.mkdir()
+    (d / 'bits.npz').write_text('x')
+    (d / 'design.features.gz').write_text('x')
+    tgd = tmp_path / 'UltraScalePlus' / 'stampdie'
+    tgd.mkdir(parents=True)
+    (tgd / 'tilegrid.json').write_text('{}')
+    monkeypatch.setattr(mkdb, '_code_digest', lambda: 'CODE_A')
+    st_a = mkdb._cache_stamp('UltraScalePlus', 'stampdie', str(d))
+    monkeypatch.setattr(mkdb, '_code_digest', lambda: 'CODE_B')
+    st_b = mkdb._cache_stamp('UltraScalePlus', 'stampdie', str(d))
+    assert st_a != st_b
+    # same code -> same stamp (aside from the file stats)
+    monkeypatch.setattr(mkdb, '_code_digest', lambda: 'CODE_A')
+    st_a2 = mkdb._cache_stamp('UltraScalePlus', 'stampdie', str(d))
+    assert st_a == st_a2
