@@ -315,7 +315,8 @@ class Assembler:
           a feature of its own at address lo+k (value bit k <->
           address lo+k, the library's ``address - start`` rule), all
           must resolve, and the missing ones are reported with the
-          line;
+          line; a 0-bit applies the database's ``[lo+k]=0`` feature
+          when there is one and is a no-op otherwise;
         * an explicit 0 that matches no DB name is the FASM no-op
           ("an explicit 0 has no effect on the bitstream output") --
           counted in ``noops``, never silent;
@@ -352,6 +353,11 @@ class Assembler:
                 miss = []
                 for k in range(width):
                     if not (value >> k) & 1:
+                        # A 0 bit is a no-op unless the database names
+                        # it: '<name>[i]=0' is a feature with bits.
+                        hit = self.lookup(ttype, f'{tail}[{lo + k}]=0')
+                        if hit is not None:
+                            self.apply(inst, ttype, *hit, text)
                         continue
                     key = f'{tail}[{lo + k}]'
                     hit = self.lookup(ttype, key)
@@ -365,6 +371,16 @@ class Assembler:
                     return False
                 return True
         if value == 0:
+            zero = []
+            if addr is not None:
+                zero = [h for h in (
+                    self.lookup(ttype, f'{tail}[{a}]=0')
+                    for a in range(min(addr), max(addr) + 1))
+                    if h is not None]
+            for hit in zero:
+                self.apply(inst, ttype, *hit, text)
+            if zero:
+                return True
             self.noops += 1  # FASM: an explicit 0 has no effect
             return False
         self.unknown_features.append(text)

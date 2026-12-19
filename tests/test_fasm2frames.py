@@ -314,6 +314,30 @@ def test_i_zero_key_resolution(tree, tmp_path, monkeypatch):
     assert 'noops 1' in open(rep).read()
 
 
+def test_ranged_value_applies_zero_bit_features(tree, tmp_path,
+                                                monkeypatch):
+    """A 0 bit of a ranged value applies the database's '[i]=0'
+    feature when there is one: 'CFG.REG[3:2]=2'b00' sets the bit of
+    'CFG.REG[3]=0' (bit 2 has no such name and stays a no-op)."""
+    order = tree['order']
+    fasm = write_fasm(tmp_path, [
+        "CLEL_L_X0Y0.SLICE_X0Y0.CFG.REG[3:2]=2'b00"])
+    npz = str(tmp_path / 'out.npz')
+    rc = run_f2f(['--die', 'testdie', fasm, '--npz', npz, '--sparse'],
+                 monkeypatch)
+    assert rc == 0
+    assert (order[7], 0, 2) in npz_bits(npz)  # 07_002 of tile0
+    # mixed value: the 1 bit resolves, the 0 bit has no '[12]=0' name
+    fasm2 = write_fasm(tmp_path, [
+        "CLEL_L_X0Y0.SLICE_X0Y0.INIT.X[13:12]=2'b10"], 'mixed.fasm')
+    npz2 = str(tmp_path / 'mixed.npz')
+    rc = run_f2f(['--die', 'testdie', fasm2, '--npz', npz2, '--sparse'],
+                 monkeypatch)
+    assert rc == 0
+    bits = npz_bits(npz2)
+    assert (order[6], 0, 3) in bits and (order[6], 0, 2) not in bits
+
+
 def test_range_expansion(tree, tmp_path, monkeypatch):
     """Address-range expansion: value bit k <-> address lo+k
     (chipsalliance/fasm canonical_features' rule); a value-less range
